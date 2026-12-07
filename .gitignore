@@ -29,6 +29,8 @@ benchmarks/qc_cnotdihedral/
 benchmarks/qasm_cnotdihedral/
 benchmarks/
 
+BenchmarksResult/
+
 # haskell
 dist
 dist-*

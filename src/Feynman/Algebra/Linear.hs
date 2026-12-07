@@ -1062,6 +1062,195 @@ prop_MatroidIntersectionSelf = do
       (y, _, _) = matroidIntersection ground independent independent
   return $ Set.size y == rank (fromList vecs)
 
+-- | Index of the lowest set bit, if any.
+lowestSetBit :: F2Vec -> Maybe Int
+lowestSetBit v = find (v @.) [0 .. width v - 1]
+
+-- | A fully reduced basis with combination tags. Each entry (p, v, t) has
+--   bit p set in v, every other entry's vector is 0 at bit p, and v is the
+--   sum of the input vectors selected by the tag t.
+type TaggedBasis = [(Int, F2Vec, F2Vec)]
+
+-- | Reduce (v, tag) against a tagged basis. Order-independent because the
+--   basis is fully reduced.
+reduceTagged :: TaggedBasis -> (F2Vec, F2Vec) -> (F2Vec, F2Vec)
+reduceTagged basis vt = foldl' step vt basis
+  where step (u, c) (p, b, s) = if u @. p then (u + b, c + s) else (u, c)
+
+-- | Builds a tagged, fully reduced basis of the span of the given vectors
+--   (dependent vectors are dropped).
+taggedBasis :: [F2Vec] -> TaggedBasis
+taggedBasis vs = foldl' insert [] (zip vs [bitI k i | i <- [0 .. k - 1]])
+  where
+    k = length vs
+    insert acc vt =
+      let (v', t') = reduceTagged acc vt in
+        case lowestSetBit v' of
+          Nothing -> acc
+          Just p  -> (p, v', t') : [ if b @. p then (q, b + v', s + t') else (q, b, s)
+                                   | (q, b, s) <- acc ]
+
+-- | Rank of a list of vectors.
+spanRank :: [F2Vec] -> Int
+spanRank = length . taggedBasis
+
+-- | A reduced basis of the span, ordered by pivot.
+spanBasis :: [F2Vec] -> [F2Vec]
+spanBasis = map snd . sortOn fst . map (\(p, v, _) -> (p, v)) . taggedBasis
+
+-- | Coefficients of a vector in terms of the given vectors:
+--   @spanCoordinates vs v == Just c@ iff @sum [vs!!i | c@.i] == v@.
+--   Partially apply it to reuse the elimination.
+spanCoordinates :: [F2Vec] -> F2Vec -> Maybe F2Vec
+spanCoordinates vs = \v ->
+  let (r, c) = reduceTagged basis (v, bitVec k 0) in
+    if popCount r == 0 then Just c else Nothing
+  where k     = length vs
+        basis = taggedBasis vs
+
+-- | Canonical representative of v in the quotient space F2^n / span(ws).
+--   The contraction of the linear matroid by ws is the linear matroid of
+--   these representatives. Partially apply it to reuse the elimination.
+quotientBy :: [F2Vec] -> F2Vec -> F2Vec
+quotientBy ws = \v -> fst (reduceTagged basis (v, bitVec 0 0))
+  where basis = [ (p, b, bitVec 0 0) | (p, b, _) <- taggedBasis ws ]
+
+-- | Masks of the two QPUs when the first n0 of n wires are on QPU0.
+qpuMasks :: Int -> Int -> (F2Vec, F2Vec)
+qpuMasks n n0 = ( fromBits (reverse [ i <  n0 | i <- [0 .. n - 1] ])
+                , fromBits (reverse [ i >= n0 | i <- [0 .. n - 1] ]) )
+
+-- | Rows of a matrix belonging to QPU0 / QPU1 (row i belongs to wire i).
+splitRowsByMask :: F2Vec -> F2Mat -> ([F2Vec], [F2Vec])
+splitRowsByMask mask0 a = ( [ r | (i, r) <- rs, mask0 @. i ]
+                          , [ r | (i, r) <- rs, not (mask0 @. i) ] )
+  where rs = zip [0 :: Int ..] (toList a)
+
+-- | The plan for one chunk under a fixed qubit split.
+data GeneralizedSplit = GeneralizedSplit
+  { gsOnQpu0  :: [Bool]     -- ^ per input parity: implemented on QPU0?
+  , gsImport0 :: [F2Vec]    -- ^ basis shared QPU1 -> QPU0 (supported on QPU1 wires)
+  , gsImport1 :: [F2Vec]    -- ^ basis shared QPU0 -> QPU1 (supported on QPU0 wires)
+  , gsLinear  :: (Int, Int) -- ^ (rank A12, rank A21): the cost of A alone
+  , gsCommon  :: Int        -- ^ |Y| = min tau0(E) + tau1(S - E): the extra cost of the phases
+  } deriving (Show)
+
+-- | Ebits of the plan: one cat-entangler per imported basis vector.
+--   Equals rank A12 + rank A21 + gsCommon.
+gsCost :: GeneralizedSplit -> Int
+gsCost g = length (gsImport0 g) + length (gsImport1 g)
+
+-- | Optimal split of the phase parities given the rows of A on each QPU
+--   (rows0 = [A11 A12], rows1 = [A21 A22]), using matroid intersection on
+--   the contracted matroids M[pi_1]/A12 (cost on QPU0) and M[pi_0]/A21
+--   (cost on QPU1).
+generalizedRankSplit :: F2Vec -> F2Vec -> [F2Vec] -> [F2Vec] -> [F2Vec] -> GeneralizedSplit
+generalizedRankSplit mask0 mask1 rows0 rows1 parities =
+  GeneralizedSplit { gsOnQpu0  = onQpu0
+                   , gsImport0 = imp0
+                   , gsImport1 = imp1
+                   , gsLinear  = (spanRank a12, spanRank a21)
+                   , gsCommon  = Set.size common }
+  where
+    a12 = map (* mask1) rows0
+    a21 = map (* mask0) rows1
+    q0  = quotientBy a12
+    q1  = quotientBy a21
+
+    -- Work over indices so equal projections stay distinct (parallel) elements.
+    idx = zip [0 :: Int ..] parities
+    m0  = Map.fromList [ (i, q0 (p * mask1)) | (i, p) <- idx ]  -- M[pi_1]/A12
+    m1  = Map.fromList [ (i, q1 (p * mask0)) | (i, p) <- idx ]  -- M[pi_0]/A21
+    indepIn m s = let vs = map (m Map.!) (Set.toList s) in spanRank vs == length vs
+
+    (common, side0, _) = minSumPartition (Map.keysSet m0) (indepIn m0) (indepIn m1)
+
+    onQpu0 = [ Set.member i side0 | (i, _) <- idx ]
+    imp0   = spanBasis (a12 ++ [ p * mask1 | (p, True)  <- zip parities onQpu0 ])
+    imp1   = spanBasis (a21 ++ [ p * mask0 | (p, False) <- zip parities onQpu0 ])
+
+-- | 'generalizedRankSplit' with the rows taken from the chunk's matrix.
+generalizedRankSplitMat :: F2Vec -> F2Vec -> F2Mat -> [F2Vec] -> GeneralizedSplit
+generalizedRankSplitMat mask0 mask1 a = generalizedRankSplit mask0 mask1 rows0 rows1
+  where (rows0, rows1) = splitRowsByMask mask0 a
+
+-- | Ebits needed for the linear part alone: rank A12 + rank A21 (optimal).
+generalizedLinearCost :: F2Vec -> F2Vec -> F2Mat -> Int
+generalizedLinearCost mask0 mask1 a =
+  let (rows0, rows1) = splitRowsByMask mask0 a in
+    spanRank (map (* mask1) rows0) + spanRank (map (* mask0) rows1)
+
+-- | Given linearly independent rows of width w, returns unit vectors that
+--   complete them to an invertible w x w matrix: e_j for every column j that
+--   is not a pivot of the reduced basis. Pivots are taken at the lowest set
+--   bit, so low columns (the data wires in a local register) are used as
+--   pivots first and high columns (ancillas) tend to keep e_j.
+completeToInvertible :: Int -> [F2Vec] -> [F2Vec]
+completeToInvertible w rows
+  | length tb /= length rows = error "completeToInvertible: rows are linearly dependent"
+  | otherwise                = [ bitI w j | j <- [0 .. w - 1], Set.notMember j pivots ]
+  where tb     = taggedBasis rows
+        pivots = Set.fromList [ p | (p, _, _) <- tb ]
+
+{- Properties for generalized rank synthesis -}
+
+-- Small random vectors / matrices of a fixed width
+arbitraryVecs :: Int -> Int -> Gen [F2Vec]
+arbitraryVecs k w = replicateM k (fromBits <$> vector w)
+
+arbitraryInvertible :: Int -> Gen F2Mat
+arbitraryInvertible n = arbitraryFixed n n `suchThat` isInvertible
+
+prop_SpanCoordinatesCorrect = do
+  w  <- choose (1, 12)
+  k  <- choose (0, 10)
+  vs <- arbitraryVecs k w
+  cs <- vector k
+  let v = foldl' (+) (bitVec w 0) [ x | (x, True) <- zip vs cs ]
+  return $ case spanCoordinates vs v of
+    Nothing -> False
+    Just c  -> foldl' (+) (bitVec w 0) [ x | (i, x) <- zip [0 ..] vs, c @. (i :: Int) ] == v
+
+prop_SpanRankAgrees = do
+  w  <- choose (1, 12)
+  k  <- choose (1, 12)
+  vs <- arbitraryVecs k w
+  return $ spanRank vs == rank (fromList vs)
+
+prop_QuotientIsContraction = do
+  -- r_{M/T}(E) = r(E u T) - r(T) equals the rank of the quotient images
+  w  <- choose (1, 10)
+  ts <- choose (0, 5) >>= \k -> arbitraryVecs k w
+  es <- choose (0, 6) >>= \k -> arbitraryVecs k w
+  let q = quotientBy ts
+  return $ spanRank (map q es) == spanRank (es ++ ts) - spanRank ts
+
+-- The split's cost is exact (= rank A12 + rank A21 + |Y|) and optimal over
+-- every assignment of phases to QPUs (brute force).
+prop_GeneralizedSplitOptimal = do
+  n  <- choose (2, 8)
+  n0 <- choose (1, n - 1)
+  a  <- arbitraryInvertible n
+  k  <- choose (0, 7)
+  ps <- arbitraryVecs k n
+  let (mask0, mask1)  = qpuMasks n n0
+      (rows0, rows1)  = splitRowsByMask mask0 a
+      g               = generalizedRankSplit mask0 mask1 rows0 rows1 ps
+      costOf asg      = spanRank (map (* mask1) (rows0 ++ [ p | (p, True)  <- zip ps asg ]))
+                      + spanRank (map (* mask0) (rows1 ++ [ p | (p, False) <- zip ps asg ]))
+      best            = minimum [ costOf asg | asg <- replicateM k [False, True] ]
+      (l12, l21)      = gsLinear g
+  return $ gsCost g == costOf (gsOnQpu0 g)
+        && gsCost g == l12 + l21 + gsCommon g
+        && gsCost g == best
+
+prop_CompletionInvertible = do
+  w    <- choose (1, 10)
+  a    <- arbitraryInvertible w
+  r    <- choose (0, w)
+  let rows = take r (toList a)
+  return $ isInvertible (fromList (rows ++ completeToInvertible w rows))
+
 tests :: () -> IO ()
 tests _ = do
   quickCheck $ prop_TransposeInvolutive
@@ -1074,4 +1263,8 @@ tests _ = do
   quickCheck $ prop_MatroidIntersectionValid
   quickCheck $ prop_MatroidIntersectionMaximal
   quickCheck $ prop_MatroidIntersectionSelf
-  
+  quickCheck $ prop_SpanCoordinatesCorrect
+  quickCheck $ prop_SpanRankAgrees
+  quickCheck $ prop_QuotientIsContraction
+  quickCheck $ prop_GeneralizedSplitOptimal
+  quickCheck $ prop_CompletionInvertible

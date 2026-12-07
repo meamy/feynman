@@ -12,16 +12,20 @@ module Feynman.Synthesis.Ranksynth.BeamSearch
   , beamSearchWithLexicographic
   , exhaustiveSearchWith
   , exhaustiveSearchWithLexicographic
-    -- Seeded, pruned search
   , BeamConfig(..)
   , SearchStats(..)
   , repairBalance
   , restrictedNeighbours
   , allWiresMovable
   , prunedBeamSearch
+  , SplitStrategy(..)
+  , SplitSearchSettings(..)
+  , defaultSplitSearchSettings
+  , SplitProblem(..)
   ) where
 
-import Feynman.Core (Block, Vertex(..))
+import Feynman.Core (Block, Vertex(..), Primitive, ID)
+import qualified Feynman.Synthesis.HypergraphPartition.PartitionConfigs as Cfg
 
 import Data.List (mapAccumL, minimumBy, sortBy)
 import Data.Ord (comparing)
@@ -248,3 +252,52 @@ prunedBeamSearch cfg movable score seed =
     finish beam rounds evals why =
       let (pm, s) = minimumBy (comparing snd) (seedScored : beam)
       in (pm, s, SearchStats rounds evals why)
+
+{- Split-search strategies and settings -}
+
+data SplitStrategy
+  = AlgebraicSearch                  -- generalized rank synthesis
+  | PersistenceTieBreakSearch
+  | FusedSearch
+  | LegacyAlgebraicSearch            -- legacy pipeline (Edmonds phase + block ULDU,
+  | LegacyPersistenceTieBreakSearch  --   original reuse prediction and span fusion)
+  | LegacyFusedSearch
+  deriving (Show, Eq, Enum, Bounded)
+
+-- | Knobs shared by all strategies. A knob a strategy does not use is ignored.
+data SplitSearchSettings = SplitSearchSettings
+  { ssUseBeamSearch      :: Bool
+  , ssUseParitySeed      :: Bool       -- seed from the parity hypergraph (HGraphParities)
+  , ssUseCNOTSeed        :: Bool       -- seed from the CNOT hypergraph (HGraphBuilder)
+  , ssEpsilon            :: Double
+  , ssBeamWidth          :: Int
+  , ssDepth              :: Int
+  , ssExactSplitLimit    :: Int        -- exhaustive search when n <= this
+  , ssPatience           :: Maybe Int  -- Algebraic/Fused beam: stop after k idle rounds
+  , ssCompareRawBaseline :: Bool       -- PersistenceTieBreak: also synthesize the raw baseline
+  , ssValidateScore      :: Bool
+  , ssShowSteps          :: Bool
+  }
+
+defaultSplitSearchSettings :: SplitSearchSettings
+defaultSplitSearchSettings = SplitSearchSettings
+  { ssUseBeamSearch      = True
+  , ssUseParitySeed      = False
+  , ssUseCNOTSeed        = False
+  , ssEpsilon            = Cfg.epsilon
+  , ssBeamWidth          = 8
+  , ssDepth              = 14
+  , ssExactSplitLimit    = 8
+  , ssPatience           = Nothing
+  , ssCompareRawBaseline = True
+  , ssValidateScore      = False
+  , ssShowSteps          = False
+  }
+
+-- | Everything every strategy needs: the circuit, its wire numbering and the seed split.
+data SplitProblem = SplitProblem
+  { spQubits :: [ID]
+  , spCirc   :: [Primitive]
+  , spQIndex :: Map ID Int
+  , spSeed   :: Map Vertex Block
+  }

@@ -94,6 +94,12 @@ processNode path (queue, seen) xs =
 -- Augmentation Algorithm for Matroid Intersection
 -- Input: Two matroid M1 = (X, I1) and M2 = (X, I2) and Y subset of I1 /\ I2
 -- Output: A larger independent set of M1 and M2, if one exists
+--
+-- Returns (Y, R, X \ R) where Y is a maximum common independent set and R is
+-- the set of elements reachable from Z1 in the final exchange graph. The pair
+-- is Edmonds' min-max certificate:
+--
+-- >   r2(R) = |Y /\ R|,   r1(X \ R) = |Y \ R|,   so  r1(X \ R) + r2(R) = |Y|.
 
 matroidIntersection :: Ord a => Set a -> (Set a -> Bool) -> (Set a -> Bool) -> (Set a, Set a, Set a)
 matroidIntersection ground indep1 indep2 = go Set.empty
@@ -147,3 +153,19 @@ findAugmentingPath ground indep1 indep2 y
                 pred'  = foldr (\v m -> Map.insert v (Just u) m) pred new
                 queue' = foldl (|>) rest new
             in bfs queue' pred'
+
+{-----------------------------------
+ Rank functions, contraction and the
+ min-sum split (generalized rank synthesis)
+ -----------------------------------}
+ 
+minSumPartition :: Ord a => Set a -> (Set a -> Bool) -> (Set a -> Bool) -> (Set a, Set a, Set a)
+minSumPartition ground indep1 indep2 = (y, u1, u2)
+  where
+    (y, reachable, _) = matroidIntersection ground indep1 indep2
+    loop indep x      = not (indep (Set.singleton x))
+    chargeTo1 x
+      | loop indep1 x = True
+      | loop indep2 x = False
+      | otherwise     = Set.notMember x reachable
+    (u1, u2) = Set.partition chargeTo1 ground

@@ -55,19 +55,22 @@ BENCHMARKS_BASE="/Users/duykhangnguyentruong/Development/Benchmark_Analysis_Data
 
 PARTITION=2
 
+# Directory for the CSV results (relative to where the script is run)
+RESULTS_DIR="BenchmarksResult"
+
 # --- Which benchmark set to run ---
 SUITE="${1:-default}"
 case "$SUITE" in
     default)
         SRC_DIR="benchmarks/qc"
-        OUT_DIR="benchmarks/qc_customized"
-        TIMINGS_CSV="fused_timings_distribute_${PARTITION}.csv"
+        OUT_DIR="benchmarks/distributed_benchmarkQC"
+        TIMINGS_CSV="algebraic_timings_distribute_${PARTITION}.csv"
         EBITS_CSV="ebits_distribute_${PARTITION}.csv"
         ;;
     cnotdihedral)
         SRC_DIR="benchmarks/qc_cnotdihedral"
         OUT_DIR="benchmarks/distributed_qc_cnotdihedral"
-        TIMINGS_CSV="pruned_algebraic_timings_distribute_${PARTITION}_cnotdihedral.csv"
+        TIMINGS_CSV="algebraic_timings_distribute_${PARTITION}_cnotdihedral.csv"
         EBITS_CSV="algebraic_ebits_distribute_${PARTITION}_cnotdihedral.csv"
         # Use every circuit in the folder (zero-padded names keep them in order)
         shopt -s nullglob
@@ -87,7 +90,9 @@ case "$SUITE" in
         ;;
 esac
 
-mkdir -p "$OUT_DIR"
+mkdir -p "$OUT_DIR" "$RESULTS_DIR"
+TIMINGS_CSV="${RESULTS_DIR}/${TIMINGS_CSV}"
+EBITS_CSV="${RESULTS_DIR}/${EBITS_CSV}"
 
 OK="✅"
 BAD="❌"
@@ -100,7 +105,9 @@ FAILED=()
 TIME_NAMES=()
 TIME_VALUES=()
 EBIT_VALUES=()
+EBIT_CHECK_VALUES=()
 ANCILLA_VALUES=()
+MISMATCHED=()
 
 # Print one aligned result row: icon, step label, detail
 row() {
@@ -134,10 +141,28 @@ read_ancillas() {
                    | grep -oE '[0-9]+' | head -n 1 || true)
 }
 
+# Bell-pair check from a distributed .qc file:
+#   "# Bell-pair count validation: MATCH (counted N, reported M)"
+#   EBIT_CHECK        <- MATCH, MISMATCH, or empty if the line is not there
+#   EBIT_CHECK_DETAIL <- the text after the colon
+# (Only AlgebraicSearch writes this line, and only with ssValidateScore = True.)
+read_ebit_check() {
+    EBIT_CHECK_DETAIL=$(grep -m1 -E '^#[[:space:]]*Bell-pair count validation:' "$1" \
+                        | sed -E 's/^#[[:space:]]*Bell-pair count validation:[[:space:]]*//' || true)
+    # Test MISMATCH first: "MISMATCH" also contains "MATCH".
+    if printf '%s' "$EBIT_CHECK_DETAIL" | grep -q 'MISMATCH'; then
+        EBIT_CHECK="MISMATCH"
+    elif printf '%s' "$EBIT_CHECK_DETAIL" | grep -q 'MATCH'; then
+        EBIT_CHECK="MATCH"
+    else
+        EBIT_CHECK=""
+    fi
+}
+
 # Append one row to the e-bit CSV:
-#   circuit, ebits, seconds, distribution, equivalence
+#   circuit, ebits, ebit_check, seconds, distribution, equivalence
 record() {
-    echo "\"$1\",$2,$3,\"$4\",\"$5\"" >> "$EBITS_CSV"
+    echo "\"$1\",$2,\"$3\",$4,\"$5\",\"$6\"" >> "$EBITS_CSV"
 }
 
 echo "Building..."
@@ -150,7 +175,7 @@ echo "Output: $OUT_DIR"
 echo ""
 
 echo "circuit,status,seconds" > "$TIMINGS_CSV"
-echo "circuit,ebits,seconds,distribution,equivalence" > "$EBITS_CSV"
+echo "circuit,ebits,ebit_check,seconds,distribution,equivalence" > "$EBITS_CSV"
 
 for CIRCUIT in "${CIRCUITS[@]}"; do
     INDEX=$((INDEX + 1))
@@ -162,7 +187,7 @@ for CIRCUIT in "${CIRCUITS[@]}"; do
     # --- Step 1: optimise + distribute (timed) ---
     START=$(now)
     OPT_RC=0
-    "$FEYNOPT" -inline -O2 -simplify -distribute "${PARTITION}" -pushswaps  "$SOURCE_FILE" > "$TARGET_FILE" || OPT_RC=$?
+    "$FEYNOPT" -inline -O2 -simplify -distribute "${PARTITION}" -pushswaps "$SOURCE_FILE" > "$TARGET_FILE" || OPT_RC=$?
     END=$(now)
     DURATION=$(elapsed "$START" "$END")
 
@@ -173,8 +198,9 @@ for CIRCUIT in "${CIRCUITS[@]}"; do
         row "$BAD" "Optimize" "feynopt failed after ${DURATION}s (exit ${OPT_RC})"
         row "-" "Verify" "skipped"
         echo "\"${CIRCUIT}\",fail,${DURATION}" >> "$TIMINGS_CSV"
-        record "$CIRCUIT" "" "$DURATION" "feynopt failed" "skipped"
+        record "$CIRCUIT" "" "" "$DURATION" "feynopt failed" "skipped"
         EBIT_VALUES+=("-")
+        EBIT_CHECK_VALUES+=("-")
         ANCILLA_VALUES+=("-")
         echo ""
         FAILED+=("$CIRCUIT")
@@ -186,6 +212,15 @@ for CIRCUIT in "${CIRCUITS[@]}"; do
     read_ebits "$TARGET_FILE"
     EBIT_VALUES+=("${EBITS:--}")
     row "$OK" "E-bits" "${EBITS:-not found}"
+
+    read_ebit_check "$TARGET_FILE"
+    EBIT_CHECK_VALUES+=("${EBIT_CHECK:--}")
+    case "$EBIT_CHECK" in
+        MATCH)    row "$OK"   "E-bit check" "$EBIT_CHECK_DETAIL" ;;
+        MISMATCH) row "$BAD"  "E-bit check" "$EBIT_CHECK_DETAIL"
+                  MISMATCHED+=("$CIRCUIT") ;;
+        *)        row "$WARN" "E-bit check" "not found in output" ;;
+    esac
 
     read_ancillas "$TARGET_FILE"
     ANCILLA_VALUES+=("${ANCILLAS:--}")
@@ -206,7 +241,7 @@ for CIRCUIT in "${CIRCUITS[@]}"; do
     elif printf '%s' "$VERIFY_STATUS" | grep -q "FAIL"; then
         row "$BAD" "Distribution" "$VERIFY_STATUS"
         row "-" "Equivalence" "skipped"
-        record "$CIRCUIT" "$EBITS" "$DURATION" "$VERIFY_STATUS" "skipped"
+        record "$CIRCUIT" "$EBITS" "$EBIT_CHECK" "$DURATION" "$VERIFY_STATUS" "skipped"
         echo ""
         FAILED+=("$CIRCUIT")
         continue
@@ -226,7 +261,7 @@ for CIRCUIT in "${CIRCUITS[@]}"; do
         row "$BAD" "Equivalence" "${FEYNVER_LINE:-feynver failed (exit ${FEYNVER_RC})}"
         FAILED+=("$CIRCUIT")
     fi
-    record "$CIRCUIT" "$EBITS" "$DURATION" \
+    record "$CIRCUIT" "$EBITS" "$EBIT_CHECK" "$DURATION" \
            "${VERIFY_STATUS:-not found}" "${FEYNVER_LINE:-feynver failed (exit ${FEYNVER_RC})}"
 
     # # Destination directory for this circuit
@@ -252,16 +287,23 @@ if [ "${#FAILED[@]}" -gt 0 ]; then
     done
 fi
 
+if [ "${#MISMATCHED[@]}" -gt 0 ]; then
+    echo "E-bit count mismatches (reported ebits /= Bell pairs in circuit):"
+    for C in "${MISMATCHED[@]}"; do
+        echo "   $BAD $C"
+    done
+fi
+
 echo ""
-echo "E-bits, max ancillas and optimize + distribute time per circuit:"
-printf "   %-28s %8s %9s %11s\n" "circuit" "e-bits" "ancillas" "time"
+echo "E-bits, e-bit check, max ancillas and optimize + distribute time per circuit:"
+printf "   %-28s %8s %11s %9s %11s\n" "circuit" "e-bits" "ebit check" "ancillas" "time"
 TOTAL_TIME=0
 for i in "${!TIME_NAMES[@]}"; do
-    printf "   %-28s %8s %9s %10ss\n" "${TIME_NAMES[$i]}" "${EBIT_VALUES[$i]}" \
-           "${ANCILLA_VALUES[$i]}" "${TIME_VALUES[$i]}"
+    printf "   %-28s %8s %11s %9s %10ss\n" "${TIME_NAMES[$i]}" "${EBIT_VALUES[$i]}" \
+           "${EBIT_CHECK_VALUES[$i]}" "${ANCILLA_VALUES[$i]}" "${TIME_VALUES[$i]}"
     TOTAL_TIME=$(awk -v a="$TOTAL_TIME" -v b="${TIME_VALUES[$i]}" 'BEGIN { printf "%.3f", a + b }')
 done
-printf "   %-28s %8s %9s %10ss\n" "TOTAL" "" "" "$TOTAL_TIME"
+printf "   %-28s %8s %11s %9s %10ss\n" "TOTAL" "" "" "" "$TOTAL_TIME"
 echo "Timings saved to ${TIMINGS_CSV}"
 echo "E-bits saved to  ${EBITS_CSV}"
 echo "────────────────────────────────────────"

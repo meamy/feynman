@@ -20,7 +20,7 @@ SYNTH_DIR="${PYTKET_DQC_DIR}/examples/benchmarks/circuits/graysynth_qasm_cnotdih
 # feynopt optimises QASM as if all qubits start in |0>, which collapses a
 # CNOT-dihedral circuit to a few X gates.
 PURE_FLAGS=(-purecircuit)
-FEYNOPT_FLAGS=(-purecircuit -inline -cnotmin)
+FEYNOPT_FLAGS=(-purecircuit -inline -O2 -cnotmin)
 
 OK="✅"
 BAD="❌"
