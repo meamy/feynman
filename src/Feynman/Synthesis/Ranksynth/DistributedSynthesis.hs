@@ -1,6 +1,6 @@
 module Feynman.Synthesis.Ranksynth.DistributedSynthesis where
 import Feynman.Core (Primitive(..), ID, Block, Vertex(..), PartitionData,
-                     isZBasisPhaseGate,
+                     isZBasisPhaseGate, getArgs,
                      catEntangler, catDisentangler,
                      catEntanglerMulti, catDisentanglerMulti)
 import Feynman.Algebra.Linear
@@ -9,7 +9,9 @@ import Feynman.Synthesis.Reversible (Phase, LinearTrans, linearSynth)
 import qualified Feynman.Synthesis.Reversible.Gray as Gray
 import Feynman.Optimization.TPar (AnalysisState(..), applyGate)
 
-import Data.List (foldl', groupBy)
+import Data.List (foldl', groupBy, partition, nub)
+import Data.Bits (popCount)
+import Data.Maybe (fromMaybe)
 
 import Data.Map (Map)
 import qualified Data.Map as Map
@@ -29,46 +31,55 @@ isPP (X _)      = True
 isPP g          = isZBasisPhaseGate g
 
 verifyDist :: [Primitive] -> PartitionData -> Bool
-verifyDist circuit initialPartitions = go circuit initialPartitions
+verifyDist circuit initialPartitions = go circuit initialPartitions Set.empty
   where
-    go :: [Primitive] -> Map ID Int -> Bool
-    go [] _ = True
-    go (gate:gs) env =
+    go :: [Primitive] -> Map ID Int -> Set.Set ID -> Bool
+    go [] _ _ = True
+
+    -- Bell pair creation: H b1; CNOT b1 b2 on two fresh Bell qubits.
+    -- This is the one quantum gate allowed between the QPUs (it costs the ebit).
+    go (H a : CNOT a' b : gs) env measured
+      | a == a', isBell a, isBell b, unplaced env a, unplaced env b = go gs env measured
+
+    go (gate:gs) env measured =
       case gate of
-        CNOT q1 q2 ->
-          -- Skip internal inter-QPU EPR generation and teleportation feedback lines
-          if isBell q1 && isBell q2
-          then go gs env
-          else case checkAndApply q1 q2 env of
-                 Just env' -> go gs env'
-                 Nothing   -> False -- Real cross-partition violation!
+        Measure q -> go gs env (Set.insert q measured)
 
-        CZ q1 q2   ->
-          -- Skip inter-QPU classical phase correction steps
-          if isBell q1 || isBell q2
-          then go gs env
-          else case checkAndApply q1 q2 env of
-                 Just env' -> go gs env'
-                 Nothing   -> False -- Real cross-partition violation!
+        -- Only Bell IDs are freed; a data wire keeps its QPU after a reset.
+        Reset q
+          | isBell q  -> go gs (Map.delete q env) (Set.delete q measured)
+          | otherwise -> go gs env (Set.delete q measured)
 
-        Reset q    ->
-          -- FREE THE QUBIT: Allow Bell proxy IDs to be reused in the next chunk
-          go gs (Map.delete q env)
+        -- Classically controlled gates: the control was measured, so only a
+        -- classical bit crosses (cat fix-up CNOT, disentangler CZ corrections).
+        CNOT c _ | Set.member c measured -> go gs env measured
+        CZ a b   | Set.member a measured || Set.member b measured -> go gs env measured
 
-        _          -> go gs env -- Single-qubit gates are inherently local
+        -- Every other gate on 2+ qubits (CNOT, CZ, Swap, Ctrl, Uninterp, ...)
+        -- must have all its qubits on one QPU.
+        _ -> case getArgs gate of
+               qs@(_:_:_) -> case placeAll qs env of
+                               Just env' -> go gs env' measured
+                               Nothing   -> False   -- real cross-partition violation
+               _          -> go gs env measured     -- single-qubit gate
 
-    -- Helper to identify dynamically generated infrastructure qubits
     isBell :: ID -> Bool
     isBell q = take 4 q == "bell"
 
-    -- Enforces partition alignment and dynamically tracks/propagates proxy placements
-    checkAndApply :: ID -> ID -> Map ID Int -> Maybe (Map ID Int)
-    checkAndApply q1 q2 env =
-      case (Map.lookup q1 env, Map.lookup q2 env) of
-        (Just p1, Just p2) -> if p1 == p2 then Just env else Nothing
-        (Just p1, Nothing) -> Just (Map.insert q2 p1 env)
-        (Nothing, Just p2) -> Just (Map.insert q1 p2 env)
-        (Nothing, Nothing) -> Just env
+    unplaced :: Map ID Int -> ID -> Bool
+    unplaced env q = Map.notMember q env
+
+    -- All qubits of one gate must be on one QPU; unplaced (Bell) qubits join it.
+    placeAll :: [ID] -> Map ID Int -> Maybe (Map ID Int)
+    placeAll qs env =
+      case nub [ p | q <- qs, Just p <- [Map.lookup q env] ] of
+        []  -> Just env                                   -- only unplaced Bell qubits
+        [p] -> Just (foldr (\q -> Map.insert q p) env qs)
+        _   -> Nothing
+
+{-----------------------------------
+ Legacy pipeline (block-ULDU linear part + separate phase imports).
+ -----------------------------------}
 
 synthSplitRank :: [ID] -> F2Mat -> Int -> Bool -> [Primitive]
 synthSplitRank ids b n down
@@ -357,8 +368,155 @@ synthDistributedMatroid ids numQpu0 outB phases =
       localPart = Map.fromList [ (Wire i, if i <= numQpu0 then 0 else 1) | i <- [1 .. n] ]
   in distSynth ids finalMat numQpu0 phases parityToPart localQIdx localPart
 
+
+-- | One QPU's half of a chunk.
+data LocalSide = LocalSide
+  { lsWires   :: [ID]        -- ^ data wires on this QPU (local coords 0..)
+  , lsGlobal  :: [Int]       -- ^ global index of each data wire
+  , lsOther   :: F2Vec       -- ^ mask of the OTHER QPU's wires
+  , lsImports :: [F2Vec]     -- ^ received basis (global coords, on the other QPU)
+  , lsBells   :: [(ID, ID)]  -- ^ per import: (receiver here, sender on the other QPU)
+  }
+
+
+-- | The algebra of one side, without gates: how chunk-input parities are
+--   written in the local register (data wires ++ receiving ancillas), the
+--   target rows of the data wires, and the final rows of the ancillas after
+--   completing to an invertible map.
+data LocalPlan = LocalPlan
+  { lpEncode  :: F2Vec -> F2Vec   -- ^ chunk-input parity -> local coords
+  , lpDecode  :: F2Vec -> F2Vec   -- ^ local coords -> chunk-input parity
+  , lpTarget  :: [F2Vec]          -- ^ final rows of the data wires (local coords)
+  , lpAncRows :: [F2Vec]          -- ^ final rows of the ancillas (local coords)
+  }
+
+
+localPlan :: Int -> [Int] -> F2Vec -> [F2Vec] -> [F2Vec] -> LocalPlan
+localPlan n global other imports rows =
+  LocalPlan { lpEncode = encode, lpDecode = decode
+            , lpTarget = targetRows, lpAncRows = ancRows }
+  where
+    nl = length global
+    k  = length imports
+    w  = nl + k
+
+    coords   = spanCoordinates imports
+    encode v =
+      let c = fromMaybe (error "localPlan: parity not covered by the imported basis")
+                        (coords (v * other))
+      in fromBits (reverse ([ v @. g | g <- global ] ++ [ c @. m | m <- [0 .. k - 1] ]))
+
+    decode r = foldl' (+) (bitVec n 0) $
+                 [ bitI n g | (j, g) <- zip [0 ..] global, r @. (j :: Int) ] ++
+                 [ v | (m, v) <- zip [0 ..] imports, r @. (nl + m) ]
+
+    targetRows = map encode rows
+    extras     = completeToInvertible w targetRows
+
+    -- Ancilla m keeps e_{nl+m} (its received value) whenever the completion
+    -- allows it; the remaining completion vectors fill the other ancillas.
+    unitIndex e = fromMaybe (error "localPlan: zero completion vector") (lowestSetBit e)
+    own      = Map.fromList [ (unitIndex e - nl, e) | e <- extras, unitIndex e >= nl ]
+    rest     = [ e | e <- extras, unitIndex e < nl ]
+    free     = [ m | m <- [0 .. k - 1], Map.notMember m own ]
+    assigned = Map.union own (Map.fromList (zip free rest))
+    ancRows  = [ assigned Map.! m | m <- [0 .. k - 1] ]
+
+-- | Local synthesis of one side: its phases and its part of the linear map.
+synthLocalSide :: LocalSide -> LocalPlan -> [Phase] -> [Primitive]
+synthLocalSide side lp phases
+  | w == 0    = []
+  | otherwise = fst (Gray.cnotMinGrayPointed input output phasesL [])
+  where
+    localIds = lsWires side ++ map fst (lsBells side)
+    w        = length localIds
+    input    = Map.fromList (zip localIds [ bitI w i | i <- [0 .. w - 1] ])
+    output   = Map.fromList (zip localIds (lpTarget lp ++ lpAncRows lp))
+    -- The zero parity is a global phase.
+    phasesL  = [ (lpEncode lp p, ang) | (p, ang) <- phases, popCount p /= 0 ]
+
+-- | The two local plans of a chunk (QPU0-first coordinates).
+generalizedLocalPlans :: Int -> F2Mat -> GeneralizedSplit -> (LocalPlan, LocalPlan)
+generalizedLocalPlans numQpu0 a plan =
+  ( localPlan n [0 .. numQpu0 - 1] mask1 (gsImport0 plan) rows0
+  , localPlan n [numQpu0 .. n - 1] mask0 (gsImport1 plan) rows1 )
+  where
+    n              = m a
+    (mask0, mask1) = qpuMasks n numQpu0
+    (rows0, rows1) = splitAt numQpu0 (toList a)
+
+-- | Z-correction wires (as a vector over the data wires) of every receiving
+--   ancilla when it is disentangled at the end of the chunk:
+--   ([bellA ancillas on QPU0], [bellB ancillas on QPU1]), in import order.
+--   The ancilla holds a parity p of the chunk input, and the data wires hold
+--   A z, so the correction is p A^(-1).
+generalizedCorrections :: Int -> F2Mat -> GeneralizedSplit -> ([F2Vec], [F2Vec])
+generalizedCorrections numQpu0 a plan = (map correction anc0, map correction anc1)
+  where
+    (lp0, lp1) = generalizedLocalPlans numQpu0 a plan
+    anc0       = map (lpDecode lp0) (lpAncRows lp0)
+    anc1       = map (lpDecode lp1) (lpAncRows lp1)
+    solveOut   = spanCoordinates (toList a)
+    correction p = fromMaybe (error "generalizedCorrections: parity outside the output space (A singular?)")
+                             (solveOut p)
+
+synthGeneralizedRank :: [ID] -> Int -> F2Mat -> [Phase] -> ([Primitive], [ID], Int)
+synthGeneralizedRank ids numQpu0 a phases = (circ, bellIds, gsCost plan)
+  where
+    n              = length ids
+    (mask0, mask1) = qpuMasks n numQpu0
+    (rows0, rows1) = splitAt numQpu0 (toList a)
+    plan           = generalizedRankSplit mask0 mask1 rows0 rows1 (map fst phases)
+    (tagged0, tagged1) = partition snd (zip phases (gsOnQpu0 plan))
+    (ph0, ph1)     = (map fst tagged0, map fst tagged1)
+
+    mkBells pre imps = [ (pre ++ show (2 * i), pre ++ show (2 * i + 1))
+                       | i <- [0 .. length imps - 1] ]
+    side0 = LocalSide { lsWires = take numQpu0 ids, lsGlobal = [0 .. numQpu0 - 1]
+                      , lsOther = mask1, lsImports = gsImport0 plan
+                      , lsBells = mkBells "bellA" (gsImport0 plan) }
+    side1 = LocalSide { lsWires = drop numQpu0 ids, lsGlobal = [numQpu0 .. n - 1]
+                      , lsOther = mask0, lsImports = gsImport1 plan
+                      , lsBells = mkBells "bellB" (gsImport1 plan) }
+
+    support v = [ ids !! j | j <- [0 .. n - 1], v @. j ]
+
+    -- 1. Share the bases (sources are untouched data wires of the other QPU)
+    entangle side = concat [ catEntanglerMulti (support v) recv send
+                           | (v, (recv, send)) <- zip (lsImports side) (lsBells side) ]
+
+    -- 2. One local synthesis per QPU
+    (lp0, lp1) = generalizedLocalPlans numQpu0 a plan
+    local0     = synthLocalSide side0 lp0 ph0
+    local1     = synthLocalSide side1 lp1 ph1
+
+    -- 3. Disentangle: Z-correct on the data wires whose parity equals the ancilla
+    (corr0, corr1) = generalizedCorrections numQpu0 a plan
+    disentangle side corrs = concat [ catDisentanglerMulti (support wv) recv
+                                    | (wv, (recv, _)) <- zip corrs (lsBells side) ]
+
+    circ = entangle side0 ++ entangle side1 ++
+           local0 ++ local1 ++
+           disentangle side0 corr0 ++ disentangle side1 corr1
+
+    bellIds = concat [ [r, s] | (r, s) <- lsBells side0 ++ lsBells side1 ]
+
+-- | Ebits of a chunk under a split, without synthesizing (exact).
+generalizedChunkCost :: F2Vec -> F2Vec -> F2Mat -> [F2Vec] -> Int
+generalizedChunkCost mask0 mask1 a parities =
+  gsCost (generalizedRankSplitMat mask0 mask1 a parities)
+
+-- | Which distributed synthesis to run on each CNOT/X/phase chunk.
+data SynthMethod
+  = GeneralizedRank  -- ^ generalizedrank.tex: shared bases + one local pass per QPU
+  | BlockULDU        -- ^ legacy: Edmonds phase split, then block-ULDU linear part
+  deriving (Show, Eq, Enum, Bounded)
+
 synthesizeUnderQubitSplit :: [Primitive] -> [ID] -> [ID] -> ([Primitive], Int)
-synthesizeUnderQubitSplit circ ids0 ids1 =
+synthesizeUnderQubitSplit = synthesizeUnderQubitSplitWith GeneralizedRank
+
+synthesizeUnderQubitSplitWith :: SynthMethod -> [Primitive] -> [ID] -> [ID] -> ([Primitive], Int)
+synthesizeUnderQubitSplitWith method circ ids0 ids1 =
   let sortedIds = ids0 ++ ids1
       numQpu0   = length ids0
       n         = length sortedIds
@@ -374,8 +532,13 @@ synthesizeUnderQubitSplit circ ids0 ids1 =
         | otherwise =
             let (phases, finalMat, finalAff) =
                   extractPhasesAndMatrix sortedIds chunk (identity n)
-                outB           = Map.fromList (zip sortedIds (toList finalMat))
-                (gates, ebits) = synthDistributedMatroid sortedIds numQpu0 outB phases
+                (gates, ebits) = case method of
+                  GeneralizedRank ->
+                    let (g, bells, e) = synthGeneralizedRank sortedIds numQpu0 finalMat phases
+                    in (g ++ map Reset bells, e)
+                  BlockULDU ->
+                    let outB = Map.fromList (zip sortedIds (toList finalMat))
+                    in synthDistributedMatroid sortedIds numQpu0 outB phases
                 -- Output is A x + b: X on every wire whose affine bit is set,
                 -- AFTER the linear synthesis. Single-qubit, so 0 ebits.
                 xFix           = [ X q | (q, True) <- zip sortedIds finalAff ]

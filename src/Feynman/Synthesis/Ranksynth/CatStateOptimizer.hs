@@ -1,5 +1,6 @@
 module Feynman.Synthesis.Ranksynth.CatStateOptimizer
   ( fusePersistentCats
+  , fusePersistentCatsSpan
   , CatSpan(..)
   , findCatSpans
   , parseCatEntangler
@@ -8,11 +9,18 @@ module Feynman.Synthesis.Ranksynth.CatStateOptimizer
   , preservesZValue
   , sameCatResource
   , fusionRemoval
+  , CatOpen(..)
+  , CatClose(..)
+  , findCatOpens
+  , findCatCloses
+  , parseCatClose
+  , fuseCloseOpen
+  , FusionEdit(..)
   ) where
 
 import Feynman.Core (Primitive(..), ID, getArgs, isZBasisPhaseGate)
 
-import Data.List (sortBy)
+import Data.List (sortBy, find)
 import Data.Ord (comparing)
 
 import qualified Data.Map as Map
@@ -129,10 +137,113 @@ fusionRemoval circ a b
          then Just (Set.unions [closeIdx, resetIdx, openIdx])
          else Nothing
 
--- Fuse all safe adjacent uses of the same cat resource.  The Int result is the
--- number of ebit initializations removed.
+-- | A cat-entangler occurrence: [start, end) indices, Bell IDs, sources.
+data CatOpen = CatOpen
+  { coStart   :: Int
+  , coEnd     :: Int
+  , coBell1   :: ID
+  , coBell2   :: ID
+  , coSources :: Set ID
+  } deriving (Show)
+
+-- | A cat-disentangler occurrence: [start, end) indices, ancilla, Z-corrected wires.
+data CatClose = CatClose
+  { ccStart   :: Int
+  , ccEnd     :: Int
+  , ccBell    :: ID
+  , ccTargets :: Set ID
+  } deriving (Show)
+
+-- | Parses @H b, Measure b, CZ b q1, CZ b q2, ...@ (at least one CZ).
+parseCatClose :: [Primitive] -> Maybe (Int, ID, Set ID)
+parseCatClose (H b : Measure m : rest)
+  | b == m = collect 2 Set.empty rest
+  where
+    collect k ts (CZ b' q : xs)
+      | b' == b = collect (k + 1) (Set.insert q ts) xs
+    collect k ts _
+      | Set.null ts = Nothing
+      | otherwise   = Just (k, b, ts)
+parseCatClose _ = Nothing
+
+findCatOpens :: [Primitive] -> [CatOpen]
+findCatOpens circ =
+  [ CatOpen i (i + len) b1 b2 (Set.fromList srcs)
+  | (i, xs) <- zip [0 ..] (suffixes circ)
+  , Just (len, b1, b2, srcs) <- [parseCatEntangler xs] ]
+
+findCatCloses :: [Primitive] -> [CatClose]
+findCatCloses circ =
+  [ CatClose i (i + len) b ts
+  | (i, xs) <- zip [0 ..] (suffixes circ)
+  , Just (len, b, ts) <- [parseCatClose xs] ]
+
+suffixes :: [a] -> [[a]]
+suffixes [] = []
+suffixes xs@(_:rest) = xs : suffixes rest
+
+-- | One fusion: gate indices to drop, and gates to insert before an index.
+data FusionEdit = FusionEdit
+  { feRemove :: Set Int
+  , feInsert :: Map.Map Int [Primitive]
+  } deriving (Show)
+
+-- | Fuse a cat-disentangler with a later cat-entangler, if it is safe.
+fuseCloseOpen :: [Primitive] -> CatClose -> CatOpen -> Maybe FusionEdit
+fuseCloseOpen circ c o
+  | coBell1 o /= b1                   = Nothing
+  | coStart o < ccEnd c               = Nothing
+  | coSources o /= ccTargets c        = Nothing
+  | length resets /= 1                = Nothing
+  | any touchesBellOtherwise middle   = Nothing
+  | not (all sourcesSafe middle)      = Nothing
+  | otherwise =
+      Just FusionEdit
+        { feRemove = Set.unions [ Set.fromList [ccStart c .. ccEnd c - 1]
+                                , Set.fromList resets
+                                , Set.fromList [coStart o .. coEnd o - 1] ]
+        , feInsert = if odd flips then Map.singleton (coStart o) [X b1] else Map.empty }
+  where
+    b1     = ccBell c
+    srcs   = ccTargets c
+    lo     = ccEnd c
+    hi     = coStart o
+    middle = zip [lo .. hi - 1] (take (hi - lo) (drop lo circ))
+
+    resets = [ i | (i, Reset q) <- middle, q == b1 ]
+    touchesBellOtherwise (_, Reset q) | q == b1 = False
+    touchesBellOtherwise (_, g) = b1 `elem` getArgs g
+
+    -- X on a source only flips the cat value; it is compensated on b1.
+    sourcesSafe (_, X q) | Set.member q srcs = True
+    sourcesSafe (_, g) = all (\q -> preservesZValue q g) (Set.toList srcs)
+    flips = length [ () | (_, X q) <- middle, Set.member q srcs ]
+
+-- | Fuse every safe (cat-disentangler, next cat-entangler on the same
+--   ancilla) pair. The Int result is the number of ebit initializations
+--   removed. Each close is paired with the first open on its ancilla after
+--   it; two fusions never touch the same gate (a second close on the same
+--   ancilla in between would make the first one unsafe).
 fusePersistentCats :: [Primitive] -> ([Primitive], Int)
 fusePersistentCats circ =
+  let opens    = findCatOpens circ                -- in increasing coStart order
+      closes   = findCatCloses circ
+      nextOpen c = find (\o -> coBell1 o == ccBell c && coStart o >= ccEnd c) opens
+      edits    = [ e | c <- closes, Just o <- [nextOpen c], Just e <- [fuseCloseOpen circ c o] ]
+      removeSet = Set.unions (map feRemove edits)
+      inserts   = Map.unionsWith (++) (map feInsert edits)
+      optimized = concat [ Map.findWithDefault [] i inserts ++
+                           [ g | Set.notMember i removeSet ]
+                         | (i, g) <- zip [0 ..] circ ]
+  in (optimized, length edits)
+
+-- | The original span-based fusion (used by the legacy strategies, so their
+--   numbers match the old pipeline exactly). Fuses two uses of the same cat
+--   resource when a cat's close corrects on the same wires as its own open
+--   and the next open uses the same sources. 'fusePersistentCats' allows
+--   every fusion this one does, and more.
+fusePersistentCatsSpan :: [Primitive] -> ([Primitive], Int)
+fusePersistentCatsSpan circ =
   let spans = findCatSpans circ
       key s = (catBell1 s, catBell2 s, Set.fromList (catSources s))
       grouped = Map.elems $ Map.fromListWith (++) [ (key s, [s]) | s <- spans ]

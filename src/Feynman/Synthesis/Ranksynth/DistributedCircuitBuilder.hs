@@ -10,7 +10,7 @@ import qualified Feynman.Synthesis.HypergraphPartition.PartitionConfigs as Cfg
 import qualified Feynman.Synthesis.HypergraphPartition.HGraphBuilder as HG
 import qualified Feynman.Synthesis.HypergraphPartition.HGraphParities as HGP
 import Feynman.Synthesis.Ranksynth.BeamSearch
-import Feynman.Synthesis.Ranksynth.CatStateOptimizer (fusePersistentCats, preservesZValue)
+import Feynman.Synthesis.Ranksynth.CatStateOptimizer (fusePersistentCats, fusePersistentCatsSpan, preservesZValue)
 import Feynman.Synthesis.Ranksynth.DistributedSynthesis
 import Feynman.Synthesis.Ranksynth.Report
 
@@ -64,17 +64,39 @@ reorderForSplit ids ordered a =
       reorderVec v = fromBits (reverse [v @. (positions Map.! q) | q <- ordered])
   in fromList [reorderVec (row a (positions Map.! q)) | q <- ordered]
 
+-- | The bases a chunk imports under a split (generalized rank synthesis), as
+--   ((direction, index), vector in 'ids' coordinates). Direction 0 = into
+--   QPU0, 1 = into QPU1. Computed in exactly the coordinates and element order
+--   synthesizeUnderQubitSplit uses, so the vectors match the synthesized cats.
 phaseImportsForSplit :: [ID] -> [ID] -> ChunkSummary -> (Int, [((Int, Int), F2Vec)])
 phaseImportsForSplit ids ids0 cs =
-  (cost, tag 0 (importedBasis s0 mask0 mask1) ++ tag 1 (importedBasis s1 mask1 mask0))
+  (gsCost plan, tag 0 (gsImport0 plan) ++ tag 1 (gsImport1 plan))
+  where
+    (ordered, _, plan) = chunkPlanForSplit ids ids0 cs
+    tag d = zipWith (\i p -> ((d, i), reorderParity ordered ids p)) [0 ..]
+
+-- | The Z-correction wires each receiving ancilla uses when it is
+--   disentangled at the end of the chunk, keyed like 'phaseImportsForSplit'
+--   ((direction, index) = the same Bell ancilla), in 'ids' coordinates.
+chunkClosingsForSplit :: [ID] -> [ID] -> ChunkSummary -> [((Int, Int), F2Vec)]
+chunkClosingsForSplit ids ids0 cs = tag 0 corr0 ++ tag 1 corr1
+  where
+    (ordered, a, plan) = chunkPlanForSplit ids ids0 cs
+    (corr0, corr1)     = generalizedCorrections (length ids0) a plan
+    tag d = zipWith (\i p -> ((d, i), reorderParity ordered ids p)) [0 ..]
+
+-- | A chunk's plan in exactly the coordinates and element order that
+--   synthesizeUnderQubitSplit uses (QPU0 wires first), so imported bases and
+--   corrections match the synthesized cats gate for gate.
+chunkPlanForSplit :: [ID] -> [ID] -> ChunkSummary -> ([ID], F2Mat, GeneralizedSplit)
+chunkPlanForSplit ids ids0 cs = (ordered, a, generalizedRankSplitMat mask0 mask1 a ps)
   where
     side0          = Set.fromList ids0
     ordered        = ids0 ++ [q | q <- ids, Set.notMember q side0]
     (mask0, mask1) = splitMasks ordered ids0
     -- Synthesis reads parities from a Map keyed in 'ordered' coordinates.
     ps             = sort (map (reorderParity ids ordered) (chunkParities cs))
-    (s0, s1, cost) = matroidPhaseSplit mask0 mask1 ps
-    tag d          = zipWith (\i p -> ((d, i), reorderParity ordered ids p)) [0 ..]
+    a              = reorderForSplit ids ordered (chunkFinal cs)
 
 -- Indices [start,end) of CNOT/X/Z-phase chunks in the ORIGINAL circuit.
 phaseChunkBounds :: [Primitive] -> [(Int, Int)]
@@ -111,13 +133,41 @@ basisStableInOriginal ids invalidations lo hi basis =
         Nothing -> True
         Just j -> j >= hi
 
-
 predictedPersistenceSaving :: [ID] -> [ChunkSummary] -> [(Int, Int)] -> Map ID (Set Int) -> [ID] -> Int
 predictedPersistenceSaving ids summaries bounds invalidations ids0 =
+  sum [ reusable cs cs' end start'
+      | ((cs, (_, end)), (cs', (start', _))) <- zip chunks (drop 1 chunks) ]
+  where
+    chunks = zip summaries bounds
+    reusable cs cs' end start' =
+      let closes = chunkClosingsForSplit ids ids0 cs
+          opens  = Map.fromList (snd (phaseImportsForSplit ids ids0 cs'))
+      in length [ () | (key, w) <- closes
+                     , Map.lookup key opens == Just w
+                     , basisStableInOriginal ids invalidations end start' w ]
+
+-- | Legacy: the phase bases a chunk imports under the old pipeline
+--   (Edmonds phase split, then one rank factorization per direction).
+legacyPhaseImportsForSplit :: [ID] -> [ID] -> ChunkSummary -> (Int, [((Int, Int), F2Vec)])
+legacyPhaseImportsForSplit ids ids0 cs =
+  (cost, tag 0 (importedBasis s0 mask0 mask1) ++ tag 1 (importedBasis s1 mask1 mask0))
+  where
+    side0          = Set.fromList ids0
+    ordered        = ids0 ++ [q | q <- ids, Set.notMember q side0]
+    (mask0, mask1) = splitMasks ordered ids0
+    -- Synthesis reads parities from a Map keyed in 'ordered' coordinates.
+    ps             = sort (map (reorderParity ids ordered) (chunkParities cs))
+    (s0, s1, cost) = matroidPhaseSplit mask0 mask1 ps
+    tag d          = zipWith (\i p -> ((d, i), reorderParity ordered ids p)) [0 ..]
+
+-- | Legacy: the original persistence prediction (same imported basis vector
+--   in two chunks, sources unchanged in the original circuit in between).
+legacyPredictedPersistenceSaving :: [ID] -> [ChunkSummary] -> [(Int, Int)] -> Map ID (Set Int) -> [ID] -> Int
+legacyPredictedPersistenceSaving ids summaries bounds invalidations ids0 =
   fst $ foldl' step (0, Map.empty) (zip bounds summaries)
   where
     step (saved, previous) ((start, end), cs) =
-      let (_, imports) = phaseImportsForSplit ids ids0 cs
+      let (_, imports) = legacyPhaseImportsForSplit ids ids0 cs
           reusable (key, basis) =
             case Map.lookup key previous of
               Just (oldBasis, oldStart) ->
@@ -130,27 +180,78 @@ predictedPersistenceSaving ids summaries bounds invalidations ids0 =
                             previous imports
       in (saved + savedHere, previous')
 
-persistenceAwareSplitCost :: [ID] -> [ChunkSummary] -> [(Int, Int)] 
-                          -> Map ID (Set Int) -> [ID] -> Int
-persistenceAwareSplitCost ids summaries bounds invalidations ids0 =
-  let raw = algebraicSplitCost ids summaries ids0
-      saved = predictedPersistenceSaving ids summaries bounds invalidations ids0
+{- Synthesis methods
+   Every search strategy runs with one of two synthesis methods. MethodOps
+   collects everything that depends on the method, so each strategy is
+   written once and the legacy strategies are the same code with the legacy
+   MethodOps. -}
+
+data MethodOps = MethodOps
+  { moMethod    :: SynthMethod
+  , moLabel     :: String   -- name in the reports
+  , moCostName  :: String   -- name of the algebraic search score in the reports
+  , moSynth     :: [Primitive] -> [ID] -> [ID] -> ([Primitive], Int)
+  , moCost      :: [ID] -> [ChunkSummary] -> [ID] -> Int
+  , moPredicted :: [ID] -> [ChunkSummary] -> [(Int, Int)] -> Map ID (Set Int) -> [ID] -> Int
+  , moFuse      :: [Primitive] -> ([Primitive], Int)
+  }
+
+methodOps :: SynthMethod -> MethodOps
+methodOps GeneralizedRank = MethodOps
+  { moMethod    = GeneralizedRank
+  , moLabel     = "generalized rank pipeline"
+  , moCostName  = "generalized rank: rank A12 + rank A21 + contracted Edmonds"
+  , moSynth     = synthesizeUnderQubitSplitWith GeneralizedRank
+  , moCost      = algebraicSplitCost
+  , moPredicted = predictedPersistenceSaving
+  , moFuse      = fusePersistentCats
+  }
+methodOps BlockULDU = MethodOps
+  { moMethod    = BlockULDU
+  , moLabel     = "legacy ULDU pipeline"
+  , moCostName  = "legacy: Edmonds phase + exact ULDU ranks"
+  , moSynth     = synthesizeUnderQubitSplitWith BlockULDU
+  , moCost      = legacyAlgebraicSplitCost
+  , moPredicted = legacyPredictedPersistenceSaving
+  , moFuse      = fusePersistentCatsSpan
+  }
+
+generalizedOps, legacyOps :: MethodOps
+generalizedOps = methodOps GeneralizedRank
+legacyOps      = methodOps BlockULDU
+
+persistenceAwareSplitCostWith :: MethodOps -> [ID] -> [ChunkSummary] -> [(Int, Int)]
+                              -> Map ID (Set Int) -> [ID] -> Int
+persistenceAwareSplitCostWith ops ids summaries bounds invalidations ids0 =
+  let raw = moCost ops ids summaries ids0
+      saved = moPredicted ops ids summaries bounds invalidations ids0
   in max 0 (raw - saved)
 
+persistenceAwareSplitCost :: [ID] -> [ChunkSummary] -> [(Int, Int)] 
+                          -> Map ID (Set Int) -> [ID] -> Int
+persistenceAwareSplitCost = persistenceAwareSplitCostWith generalizedOps
+
+lexicographicSplitScoreWith :: MethodOps -> [ID] -> [ChunkSummary] -> [(Int, Int)]
+                            -> Map ID (Set Int) -> [ID] -> (Int, Int)
+lexicographicSplitScoreWith ops ids summaries bounds invalidations ids0 =
+  let raw = moCost ops ids summaries ids0
+      reuse = moPredicted ops ids summaries bounds invalidations ids0
+  in (raw, negate reuse)
 
 lexicographicSplitScore :: [ID] -> [ChunkSummary] -> [(Int, Int)] 
                         -> Map ID (Set Int) -> [ID] -> (Int, Int)
-lexicographicSplitScore ids summaries bounds invalidations ids0 =
-  let raw = algebraicSplitCost ids summaries ids0
-      reuse = predictedPersistenceSaving ids summaries bounds invalidations ids0
-  in (raw, negate reuse)
+lexicographicSplitScore = lexicographicSplitScoreWith generalizedOps
+
+persistenceScoreBreakdownWith :: MethodOps -> [ID] -> [ChunkSummary] -> [(Int, Int)]
+                              -> Map ID (Set Int) -> [ID] -> (Int, Int, Int)
+persistenceScoreBreakdownWith ops ids summaries bounds invalidations ids0 =
+  let raw = moCost ops ids summaries ids0
+      reuse = moPredicted ops ids summaries bounds invalidations ids0
+  in (raw, reuse, max 0 (raw - reuse))
 
 persistenceScoreBreakdown :: [ID] -> [ChunkSummary] -> [(Int, Int)] 
                           -> Map ID (Set Int) -> [ID] -> (Int, Int, Int)
-persistenceScoreBreakdown ids summaries bounds invalidations ids0 =
-  let raw = algebraicSplitCost ids summaries ids0
-      reuse = predictedPersistenceSaving ids summaries bounds invalidations ids0
-  in (raw, reuse, max 0 (raw - reuse))
+persistenceScoreBreakdown = persistenceScoreBreakdownWith generalizedOps
 
 betterFinalist :: EvaluatedSplit -> EvaluatedSplit -> EvaluatedSplit
 betterFinalist x y
@@ -159,7 +260,14 @@ betterFinalist x y
   | evaluatedEbits x <= evaluatedEbits y = x
   | otherwise = y
 
--- Number of Bell pairs consumed by the CURRENT block-ULDU linear synthesis
+-- | Ebits of the linear part alone under generalized rank synthesis:
+--   rank A12 + rank A21 (a lower bound for any synthesis of A).
+linearCostGeneralized :: [ID] -> [ID] -> F2Mat -> Int
+linearCostGeneralized ids ids0 finalMat = generalizedLinearCost mask0 mask1 finalMat
+  where (mask0, mask1) = splitMasks ids ids0
+
+-- | Legacy: Bell pairs consumed by the block-ULDU linear synthesis
+--   (synthesizeUnderQubitSplitWith BlockULDU). Kept for comparison reports.
 linearCostAlgebraic :: [ID] -> [ID] -> F2Mat -> Int
 linearCostAlgebraic ids ids0 finalMat =
   let side0   = Set.fromList ids0
@@ -174,8 +282,24 @@ linearCostAlgebraic ids ids0 finalMat =
       u2Block = subMat u2 (0, n0)  (n0, sz)
   in rank uBlock + rank lBlock + rank u2Block
 
+-- | Exact ebit cost of a split under generalized rank synthesis, without
+--   synthesizing: per chunk, rank A12 + rank A21 plus the matroid-intersection
+--   size over the contracted matroids (Edmonds). Coordinate-order independent,
+--   so it equals the ebits synthesizeUnderQubitSplit reports.
 algebraicSplitCost :: [ID] -> [ChunkSummary] -> [ID] -> Int
 algebraicSplitCost ids summaries ids0 = sum (map scoreChunk summaries)
+  where
+    (mask0, mask1) = splitMasks ids ids0
+    scoreChunk cs  = generalizedChunkCost mask0 mask1 (chunkFinal cs) (chunkParities cs)
+
+-- | Lower bound from the linear parts only: sum of rank A12 + rank A21.
+linearLowerBoundSplitCost :: [ID] -> [ChunkSummary] -> [ID] -> Int
+linearLowerBoundSplitCost ids summaries ids0 =
+  sum [ linearCostGeneralized ids ids0 (chunkFinal cs) | cs <- summaries ]
+
+-- | Legacy cost (Edmonds phase split + block-ULDU linear part).
+legacyAlgebraicSplitCost :: [ID] -> [ChunkSummary] -> [ID] -> Int
+legacyAlgebraicSplitCost ids summaries ids0 = sum (map scoreChunk summaries)
   where
     (mask0, mask1) = splitMasks ids ids0
     scoreChunk cs =
@@ -184,37 +308,48 @@ algebraicSplitCost ids summaries ids0 = sum (map scoreChunk summaries)
       in phaseEbits + linearEbits
 
 -- Validate a candidate against the actual (non-persistent) synthesized cost.
-validateAlgebraicSplitCost :: [Primitive] -> [ID] -> [ChunkSummary] -> [ID] -> Bool
-validateAlgebraicSplitCost circ ids summaries ids0 =
+validateAlgebraicSplitCostWith :: MethodOps -> [Primitive] -> [ID] -> [ChunkSummary] -> [ID] -> Bool
+validateAlgebraicSplitCostWith ops circ ids summaries ids0 =
   let side0 = Set.fromList ids0
       ids1  = [q | q <- ids, Set.notMember q side0]
-  in algebraicSplitCost ids summaries ids0 ==
-     snd (synthesizeUnderQubitSplit circ ids0 ids1)
+  in moCost ops ids summaries ids0 == snd (moSynth ops circ ids0 ids1)
+
+validateAlgebraicSplitCost :: [Primitive] -> [ID] -> [ChunkSummary] -> [ID] -> Bool
+validateAlgebraicSplitCost = validateAlgebraicSplitCostWith generalizedOps
 
 {- Cost-specific search wrappers (the search itself lives in BeamSearch) -}
--- | Beam search with a synthesis-free score matching the raw ebit pipeline.
-beamSearchQubitSplitAlgebraic :: [Primitive] -> Map ID Int -> Map Vertex Block
-                              -> Double -> Int -> Int -> (Map Vertex Block, Int)
-beamSearchQubitSplitAlgebraic circ qIndexMap seed = beamSearchWith score seed
+-- | Beam search with a synthesis-free score matching the raw ebit pipeline
+--   (generalized rank synthesis).
+beamSearchQubitSplitAlgebraicWith :: MethodOps -> [Primitive] -> Map ID Int -> Map Vertex Block
+                                  -> Double -> Int -> Int -> (Map Vertex Block, Int)
+beamSearchQubitSplitAlgebraicWith ops circ qIndexMap seed = beamSearchWith score seed
   where
     ids       = Map.keys qIndexMap
     summaries = summarizeChunks ids circ
-    score pm  = algebraicSplitCost ids summaries
+    score pm  = moCost ops ids summaries
+                  (fst (splitOfPartMap qIndexMap pm))
+
+beamSearchQubitSplitAlgebraic :: [Primitive] -> Map ID Int -> Map Vertex Block
+                              -> Double -> Int -> Int -> (Map Vertex Block, Int)
+beamSearchQubitSplitAlgebraic = beamSearchQubitSplitAlgebraicWith generalizedOps
+
+exhaustiveQubitSplitAlgebraicWith :: MethodOps -> [Primitive] -> Map ID Int -> Map Vertex Block
+                                  -> Double -> (Map Vertex Block, Int)
+exhaustiveQubitSplitAlgebraicWith ops circ qIndexMap seed = exhaustiveSearchWith score seed
+  where
+    ids       = Map.keys qIndexMap
+    summaries = summarizeChunks ids circ
+    score pm  = moCost ops ids summaries
                   (fst (splitOfPartMap qIndexMap pm))
 
 exhaustiveQubitSplitAlgebraic :: [Primitive] -> Map ID Int -> Map Vertex Block
                               -> Double -> (Map Vertex Block, Int)
-exhaustiveQubitSplitAlgebraic circ qIndexMap seed = exhaustiveSearchWith score seed
-  where
-    ids       = Map.keys qIndexMap
-    summaries = summarizeChunks ids circ
-    score pm  = algebraicSplitCost ids summaries
-                  (fst (splitOfPartMap qIndexMap pm))
+exhaustiveQubitSplitAlgebraic = exhaustiveQubitSplitAlgebraicWith generalizedOps
 
 -- | Algebraic beam search: minimize RAW cost first; prefer predicted
-beamSearchQubitSplitPersistenceTieBreak :: [Primitive] -> Map ID Int -> Map Vertex Block 
-                                        -> Double -> Int -> Int -> (Map Vertex Block, (Int, Int))
-beamSearchQubitSplitPersistenceTieBreak circ qIndexMap seed eps beamWidth depth =
+beamSearchQubitSplitPersistenceTieBreakWith :: MethodOps -> [Primitive] -> Map ID Int -> Map Vertex Block
+                                            -> Double -> Int -> Int -> (Map Vertex Block, (Int, Int))
+beamSearchQubitSplitPersistenceTieBreakWith ops circ qIndexMap seed eps beamWidth depth =
   let (pm, s, _) = prunedBeamSearch cfg allWiresMovable score seed
   in (pm, s)
   where
@@ -224,99 +359,76 @@ beamSearchQubitSplitPersistenceTieBreak circ qIndexMap seed eps beamWidth depth 
     summaries = summarizeChunks ids circ
     bounds = phaseChunkBounds circ
     invalidations = sourceInvalidations ids circ
-    score pm = lexicographicSplitScore ids summaries bounds invalidations
+    score pm = lexicographicSplitScoreWith ops ids summaries bounds invalidations
                  (fst (splitOfPartMap qIndexMap pm))
 
+beamSearchQubitSplitPersistenceTieBreak :: [Primitive] -> Map ID Int -> Map Vertex Block 
+                                        -> Double -> Int -> Int -> (Map Vertex Block, (Int, Int))
+beamSearchQubitSplitPersistenceTieBreak = beamSearchQubitSplitPersistenceTieBreakWith generalizedOps
+
 -- | Small-circuit exhaustive version, again with algebra-only scoring.
-exhaustiveQubitSplitPersistenceTieBreak :: [Primitive] -> Map ID Int -> Map Vertex Block 
-                                        -> Double -> (Map Vertex Block, (Int, Int))
-exhaustiveQubitSplitPersistenceTieBreak circ qIndexMap seed =
+exhaustiveQubitSplitPersistenceTieBreakWith :: MethodOps -> [Primitive] -> Map ID Int -> Map Vertex Block
+                                            -> Double -> (Map Vertex Block, (Int, Int))
+exhaustiveQubitSplitPersistenceTieBreakWith ops circ qIndexMap seed =
   exhaustiveSearchWithLexicographic score seed
   where
     ids = Map.keys qIndexMap
     summaries = summarizeChunks ids circ
     bounds = phaseChunkBounds circ
     invalidations = sourceInvalidations ids circ
-    score pm = lexicographicSplitScore ids summaries bounds invalidations
+    score pm = lexicographicSplitScoreWith ops ids summaries bounds invalidations
                  (fst (splitOfPartMap qIndexMap pm))
+
+exhaustiveQubitSplitPersistenceTieBreak :: [Primitive] -> Map ID Int -> Map Vertex Block 
+                                        -> Double -> (Map Vertex Block, (Int, Int))
+exhaustiveQubitSplitPersistenceTieBreak = exhaustiveQubitSplitPersistenceTieBreakWith generalizedOps
 
 {- Cat Fusion Optimizer -}
 -- | Actual ebits of a split after cat fusion, and the raw (pre-fusion) count.
 -- Same pipeline evaluateFinalist runs, so the score is exact.
-fusedSplitCost :: [Primitive] -> [ID] -> [ID] -> (Int, Int)
-fusedSplitCost circ ids0 ids1 =
-  let (rawCirc, rawEbits) = synthesizeUnderQubitSplit circ ids0 ids1
-      (_, saved)          = fusePersistentCats rawCirc
+fusedSplitCostWith :: MethodOps -> [Primitive] -> [ID] -> [ID] -> (Int, Int)
+fusedSplitCostWith ops circ ids0 ids1 =
+  let (rawCirc, rawEbits) = moSynth ops circ ids0 ids1
+      (_, saved)          = moFuse ops rawCirc
   in (max 0 (rawEbits - saved), rawEbits)
+
+fusedSplitCost :: [Primitive] -> [ID] -> [ID] -> (Int, Int)
+fusedSplitCost = fusedSplitCostWith generalizedOps
 
 -- | Lexicographic: fewest ebits after fusion first; on ties prefer fewer raw
 -- ebits (the split that relies less on fusion).
-fusedSplitScore :: [Primitive] -> Map ID Int -> Map Vertex Block -> (Int, Int)
-fusedSplitScore circ qIndexMap pm =
+fusedSplitScoreWith :: MethodOps -> [Primitive] -> Map ID Int -> Map Vertex Block -> (Int, Int)
+fusedSplitScoreWith ops circ qIndexMap pm =
   let (ids0, ids1) = splitOfPartMap qIndexMap pm
-  in fusedSplitCost circ ids0 ids1
+  in fusedSplitCostWith ops circ ids0 ids1
 
-beamSearchQubitSplitFused :: [Primitive] -> Map ID Int -> Map Vertex Block
-                          -> Double -> Int -> Int -> Maybe Int
-                          -> (Map Vertex Block, (Int, Int), SearchStats)
-beamSearchQubitSplitFused circ qIndexMap seed eps beamWidth depth patience =
-  prunedBeamSearch cfg allWiresMovable (fusedSplitScore circ qIndexMap)
+fusedSplitScore :: [Primitive] -> Map ID Int -> Map Vertex Block -> (Int, Int)
+fusedSplitScore = fusedSplitScoreWith generalizedOps
+
+beamSearchQubitSplitFusedWith :: MethodOps -> [Primitive] -> Map ID Int -> Map Vertex Block
+                              -> Double -> Int -> Int -> Maybe Int
+                              -> (Map Vertex Block, (Int, Int), SearchStats)
+beamSearchQubitSplitFusedWith ops circ qIndexMap seed eps beamWidth depth patience =
+  prunedBeamSearch cfg allWiresMovable (fusedSplitScoreWith ops circ qIndexMap)
                    (repairBalance eps seed)
   where
     cfg = BeamConfig { bcEpsilon = eps , bcWidth = beamWidth , bcMaxDepth = depth
                     ,bcPatience = patience
                     , bcMaxSwaps = 400 }
 
+beamSearchQubitSplitFused :: [Primitive] -> Map ID Int -> Map Vertex Block
+                          -> Double -> Int -> Int -> Maybe Int
+                          -> (Map Vertex Block, (Int, Int), SearchStats)
+beamSearchQubitSplitFused = beamSearchQubitSplitFusedWith generalizedOps
+
+exhaustiveQubitSplitFusedWith :: MethodOps -> [Primitive] -> Map ID Int -> Map Vertex Block
+                              -> Double -> (Map Vertex Block, (Int, Int))
+exhaustiveQubitSplitFusedWith ops circ qIndexMap =
+  exhaustiveSearchWithLexicographic (fusedSplitScoreWith ops circ qIndexMap)
+
 exhaustiveQubitSplitFused :: [Primitive] -> Map ID Int -> Map Vertex Block
                           -> Double -> (Map Vertex Block, (Int, Int))
-exhaustiveQubitSplitFused circ qIndexMap =
-  exhaustiveSearchWithLexicographic (fusedSplitScore circ qIndexMap)
-
-
-{- Split-search strategies -}
-data SplitStrategy
-  = AlgebraicSearch
-  | PersistenceTieBreakSearch
-  | FusedSearch
-  deriving (Show, Eq, Enum, Bounded)
-
--- | Knobs shared by all strategies. A knob a strategy does not use is ignored.
-data SplitSearchSettings = SplitSearchSettings
-  { ssUseBeamSearch      :: Bool
-  , ssUseParitySeed      :: Bool       -- seed from the parity hypergraph (HGraphParities)
-  , ssUseCNOTSeed        :: Bool       -- seed from the CNOT hypergraph (HGraphBuilder)
-  , ssEpsilon            :: Double
-  , ssBeamWidth          :: Int
-  , ssDepth              :: Int
-  , ssExactSplitLimit    :: Int        -- exhaustive search when n <= this
-  , ssPatience           :: Maybe Int  -- Algebraic/Fused beam: stop after k idle rounds
-  , ssCompareRawBaseline :: Bool       -- PersistenceTieBreak: also synthesize the raw baseline
-  , ssValidateScore      :: Bool
-  , ssShowSteps          :: Bool
-  }
-
-defaultSplitSearchSettings :: SplitSearchSettings
-defaultSplitSearchSettings = SplitSearchSettings
-  { ssUseBeamSearch      = True
-  , ssUseParitySeed      = False
-  , ssUseCNOTSeed        = False
-  , ssEpsilon            = Cfg.epsilon
-  , ssBeamWidth          = 8
-  , ssDepth              = 14
-  , ssExactSplitLimit    = 8
-  , ssPatience           = Nothing
-  , ssCompareRawBaseline = True
-  , ssValidateScore      = False
-  , ssShowSteps          = False
-  }
-
--- | Everything every strategy needs: the circuit, its wire numbering and the seed split.
-data SplitProblem = SplitProblem
-  { spQubits :: [ID]
-  , spCirc   :: [Primitive]
-  , spQIndex :: Map ID Int
-  , spSeed   :: Map Vertex Block
-  }
+exhaustiveQubitSplitFused = exhaustiveQubitSplitFusedWith generalizedOps
 
 mkSplitProblem :: SplitSearchSettings -> [ID] -> [Primitive] -> IO SplitProblem
 mkSplitProblem s qubits circ = do
@@ -381,14 +493,9 @@ reportAncillas :: [Primitive] -> IO ()
 reportAncillas circ =
   reportDist $ "Max ancillas in use at once: " ++ show (maxAncillasInUse circ)
 
--- | Move each Reset of a Bell ancilla up to right after the last gate that
--- touches that ancilla. A Reset acts only on its own qubit, so it commutes
--- with every gate it is moved past: the circuit's action, the number of Bell
--- pairs and the ebit count are all unchanged. Ancillas are just freed as
--- soon as they are done instead of at the end of the chunk, which lowers the
--- peak ancilla count (e.g. a 'bell2' half is freed right after its
--- correction CNOT, and the bellA pairs are freed before the bellB ones start).
--- A Reset with no use of its ancilla since the previous Reset stays put.
+-- | Move each Bell ancilla's Reset to right after its last use. A Reset acts
+-- only on its own qubit, so this changes neither the circuit nor the ebit
+-- count; it only frees ancillas earlier and lowers the peak ancilla count.
 resetAncillasEarly :: [Primitive] -> [Primitive]
 resetAncillasEarly circ = concat [ emit i g | (i, g) <- indexed ]
   where
@@ -412,10 +519,16 @@ resetAncillasEarly circ = concat [ emit i g | (i, g) <- indexed ]
     emit i g
       | Set.member i movedIdx = []
       | otherwise             = g : map Reset (Map.findWithDefault [] i attach)
+  
+countBellPairs :: [Primitive] -> Int
+countBellPairs circ = length [ () | Reset q <- circ, isBellAncilla q ] `div` 2
 
 {- Strategy 1: algebraic score, no fusion -}
 runAlgebraicSearch :: SplitSearchSettings -> SplitProblem -> IO [Primitive]
-runAlgebraicSearch s sp = do
+runAlgebraicSearch = runAlgebraicSearchWith generalizedOps
+
+runAlgebraicSearchWith :: MethodOps -> SplitSearchSettings -> SplitProblem -> IO [Primitive]
+runAlgebraicSearchWith ops s sp = do
   let circ      = spCirc sp
       qIndexMap = spQIndex sp
       seedMap   = spSeed sp
@@ -425,7 +538,7 @@ runAlgebraicSearch s sp = do
       -- Score of a split without searching (same score the beam uses).
       ids        = Map.keys qIndexMap
       summaries  = summarizeChunks ids circ
-      scoreOf pm = algebraicSplitCost ids summaries (fst (splitOfPartMap qIndexMap pm))
+      scoreOf pm = moCost ops ids summaries (fst (splitOfPartMap qIndexMap pm))
       cfg = BeamConfig { bcEpsilon = eps, bcWidth = ssBeamWidth s, bcMaxDepth = ssDepth s
                        , bcPatience = ssPatience s, bcMaxSwaps = 400 }
       (bestMap, searchScore, statsLine)
@@ -441,20 +554,30 @@ runAlgebraicSearch s sp = do
                         ++ statStopReason st)
 
       (ids0, ids1) = splitOfPartMap qIndexMap bestMap
-      (synthCirc, totalEbits) = synthesizeUnderQubitSplit circ ids0 ids1
+      (synthCirc, totalEbits) = moSynth ops circ ids0 ids1
+
       -- Free each Bell ancilla right after its last use (ebits unchanged).
       distributedCirc = resetAncillasEarly synthCirc
-      scoreName = "Edmonds phase + exact ULDU ranks (no synthesis in search)"
+      scoreName = moCostName ops ++ " (no synthesis in search)"
+      linearLine = case moMethod ops of
+        GeneralizedRank -> "  of which linear parts (rank A12 + rank A21, lower bound): "
+        BlockULDU       -> "  lower bound for the linear parts alone (rank A12 + rank A21): "
 
   reportDist $ "Qubit assignment: " ++ statsLine ++ ", from " ++ seedLabel s
   reportDist $ "Seed score: " ++ show (scoreOf seedMap)
   reportQpus ids0 ids1
   when (ssShowSteps s) $ reportSynthesisSteps circ ids0 ids1
   reportDist $ "Search score (" ++ scoreName ++ "): " ++ show searchScore
+  -- when (ssValidateScore s) $
+  --   reportDist $ "Algebraic score validation: " ++
+  --                (if searchScore == totalEbits then "PASS" else "MISMATCH")
   when (ssValidateScore s) $
-    reportDist $ "Algebraic score validation: " ++
-                 (if searchScore == totalEbits then "PASS" else "MISMATCH")
+    reportDist $ "Bell-pair count validation: " ++
+                 (if countBellPairs synthCirc == totalEbits then "MATCH" else "MISMATCH")
+                 ++ " (counted " ++ show (countBellPairs synthCirc)
+                 ++ ", reported " ++ show totalEbits ++ ")"
   reportDist $ "Ebit cost: " ++ show totalEbits
+  reportDist $ linearLine ++ show (linearLowerBoundSplitCost ids summaries ids0)
   reportAncillas distributedCirc
   reportDist $ "Max ancillas in use at once (resets at chunk end): " ++
                show (maxAncillasInUse synthCirc)
@@ -463,7 +586,10 @@ runAlgebraicSearch s sp = do
 
 {- Strategy 2: algebraic score with persistence tie-break, finalists fused -}
 runPersistenceTieBreakSearch :: SplitSearchSettings -> SplitProblem -> IO [Primitive]
-runPersistenceTieBreakSearch s sp = do
+runPersistenceTieBreakSearch = runPersistenceTieBreakSearchWith generalizedOps
+
+runPersistenceTieBreakSearchWith :: MethodOps -> SplitSearchSettings -> SplitProblem -> IO [Primitive]
+runPersistenceTieBreakSearchWith ops s sp = do
   let circ      = spCirc sp
       qIndexMap = spQIndex sp
       seedMap   = spSeed sp
@@ -479,24 +605,24 @@ runPersistenceTieBreakSearch s sp = do
 
       -- Both scores operate on algebraic summaries; neither synthesizes.
       rawScoreOf pm =
-        algebraicSplitCost ids summaries (fst (splitOfPartMap qIndexMap pm))
+        moCost ops ids summaries (fst (splitOfPartMap qIndexMap pm))
       tieScoreOf pm =
-        lexicographicSplitScore ids summaries bounds invalidations
+        lexicographicSplitScoreWith ops ids summaries bounds invalidations
           (fst (splitOfPartMap qIndexMap pm))
 
       (baselineMap, baselineScore)
         | not useBeam = (seedMap, rawScoreOf seedMap)
-        | exact       = exhaustiveQubitSplitAlgebraic circ qIndexMap seedMap eps
-        | otherwise   = beamSearchQubitSplitAlgebraic circ qIndexMap seedMap
-                                                      eps (ssBeamWidth s) (ssDepth s)
+        | exact       = exhaustiveQubitSplitAlgebraicWith ops circ qIndexMap seedMap eps
+        | otherwise   = beamSearchQubitSplitAlgebraicWith ops circ qIndexMap seedMap
+                                                          eps (ssBeamWidth s) (ssDepth s)
 
       -- Persistence predicts only tie order. Raw algebraic cost is ALWAYS
       -- the first element of the ordering pair (raw, -predictedSaving).
       (tieMap, tieScore)
         | not useBeam = (seedMap, tieScoreOf seedMap)
-        | exact       = exhaustiveQubitSplitPersistenceTieBreak circ qIndexMap seedMap eps
-        | otherwise   = beamSearchQubitSplitPersistenceTieBreak circ qIndexMap seedMap
-                                                                eps (ssBeamWidth s) (ssDepth s)
+        | exact       = exhaustiveQubitSplitPersistenceTieBreakWith ops circ qIndexMap seedMap eps
+        | otherwise   = beamSearchQubitSplitPersistenceTieBreakWith ops circ qIndexMap seedMap
+                                                                    eps (ssBeamWidth s) (ssDepth s)
 
       -- Preserve the baseline in case the tie-aware beam follows a worse
       -- route. When both searches choose the same map, synthesize once.
@@ -510,10 +636,10 @@ runPersistenceTieBreakSearch s sp = do
       evaluateFinalist (origin, pm) =
         let (fIds0, fIds1) = splitOfPartMap qIndexMap pm
             (rawPredicted, reusePredicted, _) =
-              persistenceScoreBreakdown ids summaries bounds invalidations fIds0
+              persistenceScoreBreakdownWith ops ids summaries bounds invalidations fIds0
             -- Finalists only: this is NEVER called by a beam score.
-            (rawCirc, rawEbits) = synthesizeUnderQubitSplit circ fIds0 fIds1
-            (optCirc, saved)    = fusePersistentCats rawCirc
+            (rawCirc, rawEbits) = moSynth ops circ fIds0 fIds1
+            (optCirc, saved)    = moFuse ops rawCirc
             total               = max 0 (rawEbits - saved)
         in EvaluatedSplit
              { evaluatedSource    = origin
@@ -532,7 +658,7 @@ runPersistenceTieBreakSearch s sp = do
       (ids0, ids1) = splitOfPartMap qIndexMap (evaluatedMap winner)
 
   reportDist $ "Qubit assignment: " ++ searchModeLabel s n ++ " from " ++ seedLabel s
-  reportDist $ "Search objective: lexicographic (Edmonds + ULDU, -predicted reuse)"
+  reportDist $ "Search objective: lexicographic (" ++ moCostName ops ++ ", -predicted reuse)"
   reportDist $ "Raw baseline search score: " ++ show baselineScore
   reportDist $ "Tie-break search score (raw, -reuse): " ++ show tieScore
   reportDist $ "Finalists synthesized after search: " ++ show (length finalists)
@@ -562,7 +688,10 @@ runPersistenceTieBreakSearch s sp = do
 
 {- Strategy 3: synthesize + cat-fuse every candidate -}
 runFusedSearch :: SplitSearchSettings -> SplitProblem -> IO [Primitive]
-runFusedSearch s sp = do
+runFusedSearch = runFusedSearchWith generalizedOps
+
+runFusedSearchWith :: MethodOps -> SplitSearchSettings -> SplitProblem -> IO [Primitive]
+runFusedSearchWith ops s sp = do
   let circ      = spCirc sp
       qIndexMap = spQIndex sp
       seedMap   = spSeed sp
@@ -572,13 +701,13 @@ runFusedSearch s sp = do
       -- Search: every candidate is synthesized and cat-fused.
       (bestMap, searchScore, statsLine)
         | not (ssUseBeamSearch s) =
-            (seedMap, fusedSplitScore circ qIndexMap seedMap, "no search")
+            (seedMap, fusedSplitScoreWith ops circ qIndexMap seedMap, "no search")
         | n <= ssExactSplitLimit s =
-            let (pm, sc) = exhaustiveQubitSplitFused circ qIndexMap seedMap eps
+            let (pm, sc) = exhaustiveQubitSplitFusedWith ops circ qIndexMap seedMap eps
                 count    = length (allBalancedWirePartitions eps seedMap)
             in (pm, sc, "exhaustive, " ++ show count ++ " splits synthesized")
         | otherwise =
-            let (pm, sc, st) = beamSearchQubitSplitFused circ qIndexMap seedMap
+            let (pm, sc, st) = beamSearchQubitSplitFusedWith ops circ qIndexMap seedMap
                                  eps (ssBeamWidth s) (ssDepth s) (ssPatience s)
             in (pm, sc, "beam, " ++ show (statRounds st) ++ " rounds, "
                         ++ show (statEvaluations st) ++ " splits synthesized, stopped: "
@@ -586,8 +715,8 @@ runFusedSearch s sp = do
 
       -- Final synthesis of the chosen split.
       (ids0, ids1)        = splitOfPartMap qIndexMap bestMap
-      (rawCirc, rawEbits) = synthesizeUnderQubitSplit circ ids0 ids1
-      (optCirc, saved)    = fusePersistentCats rawCirc
+      (rawCirc, rawEbits) = moSynth ops circ ids0 ids1
+      (optCirc, saved)    = moFuse ops rawCirc
       distCirc            = resetAncillasEarly optCirc
       totalEbits          = max 0 (rawEbits - saved)
 
@@ -615,9 +744,13 @@ buildDistributedCircuitWith strategy settings numParts qubits circ
       sp <- mkSplitProblem settings qubits circ
       reportDist $ "Split strategy: " ++ show strategy
       case strategy of
-        AlgebraicSearch           -> runAlgebraicSearch           settings sp
-        PersistenceTieBreakSearch -> runPersistenceTieBreakSearch settings sp
-        FusedSearch               -> runFusedSearch               settings sp
+        AlgebraicSearch                 -> runAlgebraicSearchWith           generalizedOps settings sp
+        PersistenceTieBreakSearch       -> runPersistenceTieBreakSearchWith generalizedOps settings sp
+        FusedSearch                     -> runFusedSearchWith               generalizedOps settings sp
+        LegacyAlgebraicSearch           -> runAlgebraicSearchWith           legacyOps      settings sp
+        LegacyPersistenceTieBreakSearch -> runPersistenceTieBreakSearchWith legacyOps      settings sp
+        LegacyFusedSearch               -> runFusedSearchWith               legacyOps      settings sp
+
 
 buildDistributedCircuit :: Int -> [ID] -> [Primitive] -> IO [Primitive]
 buildDistributedCircuit numParts qubits circ =
@@ -626,5 +759,5 @@ buildDistributedCircuit numParts qubits circ =
     strategy = AlgebraicSearch
     settings = defaultSplitSearchSettings
                  { ssValidateScore = True
-                 , ssUseCNOTSeed = True
+                 , ssUseCNOTSeed = False
                  }
