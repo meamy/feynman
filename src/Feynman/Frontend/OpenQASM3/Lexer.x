@@ -12,8 +12,6 @@ module Feynman.Frontend.OpenQASM3.Lexer
 where
 
 import Data.Char (chr)
-import Debug.Trace (trace)
-import Feynman.Frontend.OpenQASM3.Ast
 import Feynman.Frontend.OpenQASM3.Syntax
 
 }
@@ -22,7 +20,7 @@ import Feynman.Frontend.OpenQASM3.Syntax
 %wrapper "monad"
 
 $nonletter              = [\@\`\!\"\#\$\%\&\'\(\)\*\+\,\-\.\/\:\;\<\=\>\?\[\\\]\^\_\{\|\}\~ $white]
-$letter                 = $printable # $nonletter
+$letter                 = $printable # [$nonletter 0-9]
 -- fragment ValidUnicode: [\p{Lu}\p{Ll}\p{Lt}\p{Lm}\p{Lo}\p{Nl}]; // valid unicode chars
 $firstIdCharacter       = [$letter _] -- | $validUnicode
 $generalIdCharacter     = [$firstIdCharacter 0-9]
@@ -49,7 +47,8 @@ $star                   = [\*]
                         )
 
 
-@imaginaryLiteral       = @floatLiteral $inlineSpace* "im"
+@piLiteral              = "pi"
+@imaginaryLiteral       = (@floatLiteral | @decimalIntegerLiteral) $inlineSpace* "im"
 
 @timeUnit               = "dt" | "ns" | "us" | "µs" | "ms" | "s"
 
@@ -157,6 +156,7 @@ OpenQASM3 :-
                                                 { makeLexeme AtToken }
 <default_mode>          "~"                     { makeLexeme TildeToken }
 <default_mode>          "!"                     { makeLexeme ExclamationPointToken }
+<default_mode>          "popcount"              { makeLexeme PopcountToken }
 <default_mode>          $inlineSpace+           ; -- { makeLexemeCat WhitespaceToken }
 <default_mode>          $newlineSpace+          ; -- { makeLexeme NewlineToken }
 -- EqualityOperator
@@ -188,6 +188,8 @@ OpenQASM3 :-
 <default_mode>          "<<"                    { makeLexeme DoubleLessToken }
 <default_mode>          ">>"                    { makeLexeme DoubleGreaterToken }
 -- <default_mode>          ">>" | "<<"             { makeLexemeCat BitshiftOperatorToken }
+<default_mode>          @piLiteral / ~$generalIdCharacter
+                                                { makeLexemeCat PiLiteralToken }
 <default_mode>          @imaginaryLiteral / ~$generalIdCharacter
                                                 { makeLexemeCat ImaginaryLiteralToken }
 <default_mode>          "0" [bB] ([01] "_"?)* [01]
@@ -223,7 +225,7 @@ OpenQASM3 :-
 -- used by the annotation and pragma rules.
 <eat_to_line_end>       $inlineSpace+           ;
 <eat_to_line_end>       ~[$inlineSpace] ~[$newlineSpace]* / [$newlineSpace] -- EAT_LINE_END
-                                                { makeLexemeCat RemainingLineContentToken }
+                                                { makeLexemeCat RemainingLineContentToken `andBegin` default_mode }
 <eat_to_line_end>       [$newlineSpace]         { begin default_mode }
 
 -- We need to do a little context-aware lexing when we hit a 'cal' or 'defcal'
@@ -326,11 +328,9 @@ data Lexeme = Lexeme {lexemeSource :: SourceRef, lexemeToken :: Token}
   deriving (Eq, Read, Show)
 
 makeLexeme :: Token -> AlexInput -> Int -> Alex Lexeme
--- makeLexeme token (_, _, _, str) len | trace ("makeLexeme from \"" ++ (take len str) ++ "\"") False = undefined
 makeLexeme token ((AlexPn _ l c), _, _, str) len = return (Lexeme (TextRef {sourceModule="", sourceLine=l, sourceColumn=Just c}) token)
 
 makeLexemeCat :: (String -> Token) -> AlexInput -> Int -> Alex Lexeme
--- makeLexemeCat mkToken (_, _, _, str) len | trace ("makeLexemeCat from \"" ++ (take len str) ++ "\"") False = undefined
 makeLexemeCat mkToken ((AlexPn _ l c), _, _, str) len = return (Lexeme (TextRef {sourceModule="", sourceLine=l, sourceColumn=Just c}) $ mkToken (take len str))
 
 alexEOF = return (Lexeme NilRef EofToken)
