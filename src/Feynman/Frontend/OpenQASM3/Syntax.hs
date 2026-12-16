@@ -2,8 +2,11 @@
 
 module Feynman.Frontend.OpenQASM3.Syntax
   ( ParseNode,
+    Node (..),
     Token (..),
     Tag (..),
+    SourceRef(..),
+    pp_source,
     isEmptyStatement,
     pruneEmptyStatements,
     pretty,
@@ -37,13 +40,31 @@ where
 import Data.Char
 import Data.List (intercalate, stripPrefix)
 import Data.Maybe (fromMaybe, listToMaybe)
-import Debug.Trace (trace)
-import Feynman.Frontend.OpenQASM3.Ast
+
 import Numeric
 import Text.Read (readMaybe)
 
+{- Syntax trees -}
+data SourceRef where
+  NilRef :: SourceRef
+  TextRef :: {sourceModule :: String, sourceLine :: Int, sourceColumn :: Maybe Int} -> SourceRef
+  deriving (Eq, Read)
+
+pp_source :: SourceRef -> String
+pp_source NilRef = "unknown"
+pp_source (TextRef mod line col) = "line " ++ show line ++ ", col " ++ show col ++ " (" ++ show mod ++ ")"
+
+instance Show SourceRef where
+  show = pp_source
+
+data Node t c where
+  NilNode :: Node t c
+  Node :: {tag :: t, children :: [Node t c], context :: c} -> Node t c
+  deriving (Eq, Read, Show)
+
 type ParseNode = Node Tag SourceRef
 
+{- Tokens -}
 data Token
   = EofToken
   | OpenqasmToken
@@ -149,8 +170,10 @@ data Token
   | -- BitshiftOperator
     DoubleLessToken
   | DoubleGreaterToken
+  | PopcountToken
   | --
-    ImaginaryLiteralToken String
+    PiLiteralToken String
+  | ImaginaryLiteralToken String
   | BinaryIntegerLiteralToken String
   | OctalIntegerLiteralToken String
   | DecimalIntegerLiteralToken String
@@ -234,6 +257,7 @@ data Tag
   | Identifier {identifierName :: String, identifierTok :: Token} -- []
   | IntegerLiteral {integerVal :: Integer, integerTok :: Token} -- []
   | FloatLiteral {floatVal :: Double, floatTok :: Token} -- []
+  | PiLiteral {piVal :: Double, piTok :: Token} -- []
   | ImaginaryLiteral {imaginaryVal :: Double, imaginaryTok :: Token} -- []
   | BooleanLiteral {booleanVal :: Bool, booleanTok :: Token} -- []
   | BitstringLiteral {bitstringVal :: [Bool], bitstringTok :: Token} -- []
@@ -268,12 +292,33 @@ data Tag
   | DefcalTarget {defcalTargetName :: String, defcalTargetTok :: Token} -- []
   | ArgumentDefinition -- [{Scalar,Qubit,Creg,Qreg,*ArrayRef}TypeSpec, Identifier]
   | List -- [element..]
+  -- Not a syntax element, used as the tag for a nil node
+  | NilTag
   deriving (Eq, Read, Show)
+
+isNilNode :: Node t c -> Bool
+isNilNode NilNode = True
+isNilNode _ = False
 
 isEmptyStatement :: Node Tag c -> Bool
 isEmptyStatement NilNode = True
 isEmptyStatement (Node Statement (NilNode : _) _) = True
 isEmptyStatement _ = False
+
+-- | Returns the tag of a node
+getTag :: ParseNode -> Tag
+getTag NilNode    = NilTag
+getTag (Node t _ _) = t
+
+-- | Returns the tag of a node
+getChildren :: ParseNode -> [ParseNode]
+getChildren NilNode       = []
+getChildren (Node _ xs _) = xs
+
+-- | Returns the metadata
+getSource :: ParseNode -> SourceRef
+getSource NilNode      = NilRef
+getSource (Node _ _ c) = c
 
 pruneEmptyStatements :: Node Tag c -> Node Tag c
 pruneEmptyStatements NilNode = NilNode
@@ -381,6 +426,7 @@ pretty (Node CallExpr [ident, params] _) = pretty ident ++ "(" ++ prettyList par
 pretty (Node (Identifier _ tok) [] _) = tokenStr tok
 pretty (Node (IntegerLiteral _ tok) [] _) = tokenStr tok
 pretty (Node (FloatLiteral _ tok) [] _) = tokenStr tok
+pretty (Node (PiLiteral _ tok) [] _) = tokenStr tok
 pretty (Node (ImaginaryLiteral _ tok) [] _) = tokenStr tok
 pretty (Node (BooleanLiteral _ tok) [] _) = tokenStr tok
 pretty (Node (BitstringLiteral _ tok) [] _) = tokenStr tok
@@ -462,6 +508,7 @@ parenthesizeNonTrivialExpr expr =
     isTrivialExpr (Node (Identifier _ _) [] _) = True
     isTrivialExpr (Node (IntegerLiteral _ _) [] _) = True
     isTrivialExpr (Node (FloatLiteral _ _) [] _) = True
+    isTrivialExpr (Node (PiLiteral _ _) [] _) = True
     isTrivialExpr (Node (ImaginaryLiteral _ _) [] _) = True
     isTrivialExpr (Node (BooleanLiteral _ _) [] _) = True
     isTrivialExpr (Node (BitstringLiteral _ _) [] _) = True
@@ -479,31 +526,42 @@ tokenIdentifierName (AnnotationKeywordToken ('@' : str)) = str
 tokenIdentifierName (AnnotationKeywordToken str) = str
 
 tokenIntegerVal :: Token -> Integer
-tokenIntegerVal tok =
-  case tok of
-    BinaryIntegerLiteralToken str -> error "Unimplemented" -- readLiteral readBin $ stripPrefix 'b' str
-    OctalIntegerLiteralToken str -> readLiteral readOct $ stripPrefix 'o' str
-    DecimalIntegerLiteralToken str -> readLiteral readDec str
-    HexIntegerLiteralToken str -> readLiteral readHex $ stripPrefix 'x' str
-  where
-    stripPrefix lc (x : y : remain) | x == '0' && toLower y == lc = remain
-    readLiteral f str = case f str of [(val, "")] -> val
+tokenIntegerVal tok = case tok of
+  BinaryIntegerLiteralToken str -> digits 2 (drop 2 str)
+  OctalIntegerLiteralToken str -> digits 8 (drop 2 str)
+  DecimalIntegerLiteralToken str -> digits 10 str
+  HexIntegerLiteralToken str -> digits 16 (drop 2 str)
+  _ -> error ("tokenIntegerVal: expected an integer literal, got " ++ show tok)
+  where digits base = foldl (\n c -> n*base + toInteger (digitToInt c)) 0 . filter (/= '_')
 
 tokenFloatVal :: Token -> Double
-tokenFloatVal (FloatLiteralToken str) = case readFloat str of [(val, "")] -> val
-tokenFloatVal (ImaginaryLiteralToken str) = case readFloat str of [(val, "im")] -> val
+tokenFloatVal tok = case tok of
+  FloatLiteralToken str -> number str
+  PiLiteralToken _ -> pi
+  ImaginaryLiteralToken str -> number (takeWhile (/= 'i') str)
+  _ -> error ("tokenFloatVal: expected a floating-point literal, got " ++ show tok)
+  where
+    number raw = let str = filter (\c -> c /= '_' && not (isSpace c)) raw
+                     leading = if take 1 str == "." then '0':str else str
+                     (mantissa, exponent) = break (`elem` "eE") leading
+                     -- Haskell's reader needs a digit after the decimal point,
+                     -- including before an exponent: 1.e2 becomes 1.0e2.
+                     normalized = mantissa ++ trailingZero mantissa ++ exponent
+                 in case readFloat normalized of
+                   [(val, "")] -> val
+                   _ -> error ("tokenFloatVal: invalid numeric literal " ++ show raw)
+    trailingZero str = case reverse str of
+      '.':_ -> "0"
+      _ -> ""
 
 tokenBooleanVal :: Token -> Bool
-tokenBooleanVal (BooleanLiteralToken str) = str == "true"
+tokenBooleanVal (BooleanLiteralToken "true") = True
+tokenBooleanVal (BooleanLiteralToken "false") = False
+tokenBooleanVal tok = error ("tokenBooleanVal: expected a Boolean literal, got " ++ show tok)
 
 tokenBitstringVal :: Token -> [Bool]
-tokenBitstringVal (BitstringLiteralToken str) = (readLiteral . stripQuotes) str
-  where
-    stripQuotes = removeFirstQ . reverse . removeFirstQ . reverse
-    removeFirstQ ('"' : remain) = remain
-    readLiteral "" = []
-    readLiteral ('0' : remain) = False : readLiteral remain
-    readLiteral ('1' : remain) = True : readLiteral remain
+tokenBitstringVal (BitstringLiteralToken str) = map (== '1') (filter (`elem` "01") str)
+tokenBitstringVal tok = error ("tokenBitstringVal: expected a bit-string literal, got " ++ show tok)
 
 tokenTimingVal :: Token -> Timing
 tokenTimingVal (TimingLiteralToken str) = undefined
@@ -633,6 +691,7 @@ tokenStr LessEqualsToken = "<="
 tokenStr GreaterEqualsToken = ">="
 tokenStr DoubleLessToken = "<<"
 tokenStr DoubleGreaterToken = ">>"
+tokenStr (PiLiteralToken str) = str
 tokenStr (ImaginaryLiteralToken str) = str
 tokenStr (BinaryIntegerLiteralToken str) = str
 tokenStr (OctalIntegerLiteralToken str) = str
@@ -725,6 +784,10 @@ floatLiteralNode :: Double -> Node Tag ()
 -- TODO "show num" probably compatible enough but this should be checked
 floatLiteralNode val =
   node (FloatLiteral {floatVal = val, floatTok = FloatLiteralToken (show val)}) []
+
+piLiteralNode :: Double -> Node Tag ()
+piLiteralNode val =
+  node (PiLiteral {piVal = val, piTok = PiLiteralToken (show val ++ "pi")}) []
 
 imaginaryLiteralNode :: Double -> Node Tag ()
 imaginaryLiteralNode val =
