@@ -9,12 +9,9 @@ module Feynman.Synthesis.Ranksynth.BeamSearch
   , neighbours
   , dedupPartitions
   , beamSearchWith
-  , beamSearchWithLexicographic
   , exhaustiveSearchWith
-  , exhaustiveSearchWithLexicographic
   , BeamConfig(..)
   , SearchStats(..)
-  , repairBalance
   , restrictedNeighbours
   , allWiresMovable
   , prunedBeamSearch
@@ -22,10 +19,13 @@ module Feynman.Synthesis.Ranksynth.BeamSearch
   , SplitSearchSettings(..)
   , defaultSplitSearchSettings
   , SplitProblem(..)
+  , GlobalPlanMode(..)
+  , RelaxMode(..)
   ) where
 
 import Feynman.Core (Block, Vertex(..), Primitive, ID)
 import qualified Feynman.Synthesis.HypergraphPartition.PartitionConfigs as Cfg
+import Feynman.Synthesis.Ranksynth.HBoundarySynthesis (GlobalPlanMode(..), RelaxMode(..))
 
 import Data.List (mapAccumL, minimumBy, sortBy)
 import Data.Ord (comparing)
@@ -132,20 +132,6 @@ beamSearchWith score seed eps beamWidth depth =
       finalBeam = iterate step [seedScored] !! depth
   in minimumBy (comparing snd) (seedScored : finalBeam)
 
-beamSearchWithLexicographic :: (Map Vertex Block -> (Int, Int))
-                            -> Map Vertex Block -> Double -> Int -> Int 
-                            -> (Map Vertex Block, (Int, Int))
-beamSearchWithLexicographic score seed eps beamWidth depth =
-  let seedScored = (seed, score seed)
-      step beam =
-        let expanded = concatMap (neighbours eps . fst) beam
-            pool = map fst beam ++ expanded
-            uniquePool = dedupPartitions pool
-            scored = [(pm, score pm) | pm <- uniquePool]
-        in take beamWidth (sortBy (comparing snd) scored)
-      finalBeam = iterate step [seedScored] !! depth
-  in minimumBy (comparing snd) (seedScored : finalBeam)
-
 -- Exhaustive search over every balanced wire assignment, given any scoring
 -- function. Only the seed's non-wire vertices are kept as-is.
 exhaustiveSearchWith :: (Map Vertex Block -> Int) -> Map Vertex Block -> Double
@@ -154,44 +140,23 @@ exhaustiveSearchWith score seed eps =
   minimumBy (comparing snd)
     [ (pm, score pm) | pm <- allBalancedWirePartitions eps seed ]
 
-exhaustiveSearchWithLexicographic :: (Map Vertex Block -> (Int, Int)) 
-                                  -> Map Vertex Block -> Double
-                                  -> (Map Vertex Block, (Int, Int))
-exhaustiveSearchWithLexicographic score seed eps =
-  minimumBy (comparing snd)
-    [(pm, score pm) | pm <- allBalancedWirePartitions eps seed]
-
 data BeamConfig = BeamConfig
   { bcEpsilon  :: Double
   , bcWidth    :: Int
-  , bcMaxDepth :: Int       
-  , bcPatience :: Maybe Int  
-  , bcMaxSwaps :: Int       
+  , bcMaxDepth :: Int
+  , bcPatience :: Maybe Int
+  , bcMaxSwaps :: Int
   }
 
 data SearchStats = SearchStats
-  { statRounds      :: Int     
-  , statEvaluations :: Int     
+  { statRounds      :: Int
+  , statEvaluations :: Int
   , statStopReason  :: String
   }
 
 -- Every wire may move: the unrestricted neighbourhood.
 allWiresMovable :: Map Vertex Block -> Set Vertex
 allWiresMovable = Set.fromList . wireVertices
-
--- Move wires from the heavier block to the lighter one until the split is
-repairBalance :: Double -> Map Vertex Block -> Map Vertex Block
-repairBalance eps pm
-  | isBalanced eps pm        = pm
-  | length (wireVertices pm) < 2 = pm   -- cannot be balanced; avoid looping
-  | otherwise =
-      case [ v | v <- wireVertices pm, Map.findWithDefault 0 v pm == heavy ] of
-        (v:_) -> repairBalance eps (Map.insert v light pm)
-        []    -> pm
-  where
-    w0 = blockWireWeight 0 pm
-    w1 = blockWireWeight 1 pm
-    (heavy, light) = if w0 >= w1 then (0, 1) else (1, 0)
 
 -- Flip and swap neighbours that move at least one wire of 'movable'.
 -- Only Wire vertices are moved; parity/gate vertices never affect the score.
@@ -257,11 +222,8 @@ prunedBeamSearch cfg movable score seed =
 
 data SplitStrategy
   = AlgebraicSearch                  -- generalized rank synthesis
-  | PersistenceTieBreakSearch
-  | FusedSearch
-  | LegacyAlgebraicSearch            -- legacy pipeline (Edmonds phase + block ULDU,
-  | LegacyPersistenceTieBreakSearch  --   original reuse prediction and span fusion)
-  | LegacyFusedSearch
+  | LegacyAlgebraicSearch            -- legacy pipeline (Edmonds phase + block ULDU)
+  | HBoundarySearch                  -- generalized ranksynth Sec. 3 / 3.1 / 3.2 (HBoundarySynthesis)
   deriving (Show, Eq, Enum, Bounded)
 
 -- | Knobs shared by all strategies. A knob a strategy does not use is ignored.
@@ -273,10 +235,19 @@ data SplitSearchSettings = SplitSearchSettings
   , ssBeamWidth          :: Int
   , ssDepth              :: Int
   , ssExactSplitLimit    :: Int        -- exhaustive search when n <= this
-  , ssPatience           :: Maybe Int  -- Algebraic/Fused beam: stop after k idle rounds
-  , ssCompareRawBaseline :: Bool       -- PersistenceTieBreak: also synthesize the raw baseline
+  , ssPatience           :: Maybe Int  -- beam: stop after k idle rounds
   , ssValidateScore      :: Bool
   , ssShowSteps          :: Bool
+    -- Ancilla pool of HBoundarySearch (PooledSynthesis).
+  , ssPoolTieBreak       :: Bool       -- step 2: window-aware tie-break
+  , ssPoolMaxHeld        :: Maybe Int  -- step 3: max ancillas kept per QPU across a chunk end
+  , ssPoolLookahead      :: Int        -- step 4: future chunks checked for usefulness (0 = off)
+  , ssPoolHorizon        :: Int        -- segments followed when measuring a window
+    -- HBoundarySearch only (generalized ranksynth, Sections 3, 3.1 and 3.2).
+  , ssHClearLocal        :: Bool            -- Sec. 3 barrier rule (False: original evict rule)
+  , ssHGlobalPlan        :: GlobalPlanMode  -- Sec. 3.1 single matroid problem over all blocks
+  , ssHGlobalLimit       :: Int             -- skip the global plan above this many phase terms
+  , ssHRelaxH            :: RelaxMode       -- Sec. 3.2 relaxed chunk targets before a barrier
   }
 
 defaultSplitSearchSettings :: SplitSearchSettings
@@ -289,9 +260,16 @@ defaultSplitSearchSettings = SplitSearchSettings
   , ssDepth              = 14
   , ssExactSplitLimit    = 8
   , ssPatience           = Nothing
-  , ssCompareRawBaseline = True
   , ssValidateScore      = False
   , ssShowSteps          = False
+  , ssPoolTieBreak       = True
+  , ssPoolMaxHeld        = Nothing
+  , ssPoolLookahead      = 4
+  , ssPoolHorizon        = 32
+  , ssHClearLocal        = True
+  , ssHGlobalPlan        = GlobalBest
+  , ssHGlobalLimit       = 512
+  , ssHRelaxH            = RelaxBest
   }
 
 -- | Everything every strategy needs: the circuit, its wire numbering and the seed split.

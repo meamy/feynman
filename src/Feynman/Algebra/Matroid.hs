@@ -106,7 +106,7 @@ matroidIntersection ground indep1 indep2 = go Set.empty
   where
     go y = case findAugmentingPath ground indep1 indep2 y of
       -- If there is existed direct path from Z1 to Z2, output Y'
-      -- Update Y with Y' = {z0,...,zn} \/ {ym+1,...yn} 
+      -- Update Y with Y' = {z0,...,zn} \/ {ym+1,...yn}
       Right path  -> go (symmetricDifference y (Set.fromList path))
       -- Else Y is the largest common independent set of M1 and M2
       -- Return y, partition A and B
@@ -141,7 +141,7 @@ findAugmentingPath ground indep1 indep2 y
         walk n acc = case Map.lookup n pred of
           Just (Just parent) -> walk parent (n:acc)
           _                   -> n:acc
-    
+
     -- BFS Algo
     bfs queue pred = case viewl queue of
       EmptyL    -> Left (reachable, ground `Set.difference` reachable)
@@ -158,7 +158,15 @@ findAugmentingPath ground indep1 indep2 y
  Rank functions, contraction and the
  min-sum split (generalized rank synthesis)
  -----------------------------------}
- 
+
+-- | Edmonds' min-max theorem used as an optimiser: splits the ground set into
+--   (U1, U2) minimising  r1(U1) + r2(U2).  Returns (Y, U1, U2) with
+--
+-- >   r1(U1) + r2(U2) = |Y| = max common independent set size
+--
+--   (r1, r2 are the rank functions of the two oracles). U1 is the side
+--   charged to the first matroid. Loops of M1 are put in U1 and the remaining
+--   loops of M2 in U2; this never increases either rank.
 minSumPartition :: Ord a => Set a -> (Set a -> Bool) -> (Set a -> Bool) -> (Set a, Set a, Set a)
 minSumPartition ground indep1 indep2 = (y, u1, u2)
   where
@@ -169,3 +177,37 @@ minSumPartition ground indep1 indep2 = (y, u1, u2)
       | loop indep2 x = False
       | otherwise     = Set.notMember x reachable
     (u1, u2) = Set.partition chargeTo1 ground
+
+-- | Step 2 (window-aware tie-break). 'minSumPartition' breaks every tie the
+--   same way: an element that is not reachable goes to U1. This version
+--   first computes that optimal split, then tries to move elements to the
+--   side the caller prefers.
+--
+--   Each entry (x, toFirst) of 'prefs' asks to put x in U1 (toFirst = True)
+--   or in U2 (toFirst = False). The entries are tried in list order, so put
+--   the strongest wishes first. A move is kept only when
+--   r1(U1) + r2(U2) stays at the optimum, so the result is still an optimal
+--   split. The rank functions must belong to the same matroids as the
+--   independence oracles.
+minSumPartitionPreferring :: Ord a
+                          => Set a
+                          -> (Set a -> Bool) -> (Set a -> Bool)
+                          -> (Set a -> Int)  -> (Set a -> Int)
+                          -> [(a, Bool)]
+                          -> (Set a, Set a, Set a)
+minSumPartitionPreferring ground indep1 indep2 rank1 rank2 prefs = (y, u1', u2')
+  where
+    (y, u1, u2) = minSumPartition ground indep1 indep2
+    optimum     = rank1 u1 + rank2 u2
+    (u1', u2')  = foldl move (u1, u2) prefs
+
+    move (a, b) (x, toFirst)
+      | toFirst && Set.member x b =
+          let a' = Set.insert x a
+              b' = Set.delete x b
+          in if rank1 a' + rank2 b' <= optimum then (a', b') else (a, b)
+      | not toFirst && Set.member x a =
+          let a' = Set.delete x a
+              b' = Set.insert x b
+          in if rank1 a' + rank2 b' <= optimum then (a', b') else (a, b)
+      | otherwise = (a, b)
