@@ -22,9 +22,9 @@ CIRCUITS=(
     "gf2^7_mult"
     "gf2^8_mult"
     "gf2^9_mult"
-    # "gf2^10_mult"
-    # "gf2^16_mult"
-    # grover_5
+    "gf2^10_mult"
+    "gf2^16_mult"
+    grover_5
     ham15-high
     ham15-low
     ham15-med
@@ -187,7 +187,7 @@ for CIRCUIT in "${CIRCUITS[@]}"; do
     # --- Step 1: optimise + distribute (timed) ---
     START=$(now)
     OPT_RC=0
-    "$FEYNOPT" -inline -O2 -simplify -distribute "${PARTITION}" -pushswaps "$SOURCE_FILE" > "$TARGET_FILE" || OPT_RC=$?
+    "$FEYNOPT" -inline -O2 -pushswaps -distribute "${PARTITION}" "$SOURCE_FILE" > "$TARGET_FILE" || OPT_RC=$?
     END=$(now)
     DURATION=$(elapsed "$START" "$END")
 

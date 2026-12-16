@@ -51,6 +51,8 @@ library
                        Feynman.Synthesis.HypergraphPartition.HGraphParities,
                        Feynman.Synthesis.HypergraphPartition.PartitionConfigs,
                        
+                       Feynman.Synthesis.Ranksynth.PooledSynthesis,
+                       Feynman.Synthesis.Ranksynth.HBoundarySynthesis,
                        Feynman.Synthesis.Ranksynth.DistributedSynthesis,
                        Feynman.Synthesis.Ranksynth.DistributedCircuitBuilder,
                        Feynman.Synthesis.Ranksynth.BeamSearch,

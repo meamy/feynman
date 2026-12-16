@@ -15,7 +15,7 @@ import Feynman.Core (Primitive,
                      ids, isCNOT, Primitive (CNOT))
 
 import  Feynman.Synthesis.Ranksynth.DistributedCircuitBuilder (
-      buildDistributedCircuit, takeDistReport)
+      buildDistributedCircuit, buildDistributedCircuitHBoundary, takeDistReport)
 
 import qualified Feynman.Frontend.DotQC as DotQC
 
@@ -132,7 +132,7 @@ dotQCPass pass = case pass of
   Decompile   -> decompileDotQC
   PushSwaps   -> optimizeDotQC (\_ _ -> pushSwaps)
   Distribute k -> \qc ->  -- Modified: bind the parameter 'k'
-    let qc' = optimizeDotQC (\qubits _ -> unsafePerformIO . buildDistributedCircuit k qubits) qc
+    let qc' = optimizeDotQC (\qubits _ -> unsafePerformIO . buildDistributedCircuitHBoundary k qubits) qc
         -- Extract all IDs present in the new synthesized circuit body
         newQubits = ids (concatMap (DotQC.toCliffordT . DotQC.body) (DotQC.decls qc'))
     -- Append any newly discovered qubits to the global .v list, avoiding duplicates
