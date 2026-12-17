@@ -687,7 +687,7 @@ substitute xs p (Pathsum a b c d e f) = Pathsum a b c d e' f' where
 
 -- | Apply a predicate to the state
 applyPredicate :: (Eq g, Abelian g) => SBool Var -> Pathsum g -> Pathsum g
-applyPredicate p (Pathsum a b c d e f) = Pathsum a b c (d+1) e' f where
+applyPredicate p (Pathsum a b c d e f) = Pathsum (a+2) b c (d+1) e' f where
   e' = e + lift (ofVar (PVar d) * (1 + p))
 
 -- | Return the projector for a state

@@ -279,7 +279,7 @@ isMono = (1 >=) . Map.size . getTerms
 
 -- | Check if the polynomial is constant
 isConst :: Ord (Monomial v repr) => Multilinear v r repr -> Bool
-isConst = (== [Monomial Set.empty]) . Map.keys . getTerms
+isConst = (all (== (Monomial Set.empty))) . Map.keys . getTerms
 
 -- | Check if a variable is used in the polynomial
 contains :: Ord v => v -> Multilinear v r repr -> Bool
