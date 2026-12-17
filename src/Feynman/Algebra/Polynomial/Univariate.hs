@@ -125,9 +125,13 @@ unifyOrder (Cyc n p) (Cyc m q)
 
 -- | Rewrite the cyclotomic in lowest order
 reduceOrder :: (Eq r, Num r) => Cyclotomic r -> Cyclotomic r
-reduceOrder (Cyc m c) = Cyc m' c'
+reduceOrder (Cyc m c) = Cyc m' c''
   where m' = m `div` d
         c' = Univariate . Map.mapKeysMonotonic (`div` d) $ getCoeffs c
+        c'' = Univariate . Map.fromListWith (+) . map degRed . Map.toList $ getCoeffs c'
+        degRed (k,r) = case m' `mod` 2 of
+          0 -> (k `mod` (m' `div` 2), (-1)^(k `div` (m' `div` 2)) * r)
+          1 -> (k `mod` m', r)
         d  = foldr gcd m . Map.keys $ getCoeffs c
 
 -- | Construct the cyclotomic polynomial \(\zeta_i\)
