@@ -79,6 +79,7 @@ shiftAll :: Int -> Int -> (Var -> Var)
 shiftAll i j = go
   where go (IVar i') = IVar (i + i')
         go (PVar j') = PVar (j + j')
+        go (FVar v)  = FVar v
 
 -- | Check if a variable is an input
 isI :: Var -> Bool
@@ -850,14 +851,18 @@ unChoi sop@(Pathsum a b c d e f)
 channelize :: (Eq g, Abelian g) => Pathsum g -> Pathsum g
 channelize sop = tensor (conjugate sop) sop
 
--- | Construct a controlled path sum
-controlled :: (Eq g, Abelian g) => Pathsum g -> Pathsum g
-controlled sop@(Pathsum a b c d e f) = Pathsum a (b+1) (c+1) d e' f' where
-  shift   = shiftI 1
-  x       = ofVar $ IVar 0
-  e'      = (lift x)*(renameMonotonic shift e)
-  f'      = [lift x] ++ (map g . zip [1..] . map (renameMonotonic shift) $ f)
-  g (i,y) = (ofVar $ IVar i) + x*((ofVar $ IVar i) + y)
+-- | Attempt to construct a controlled path sum
+controlledMaybe :: (Eq g, Abelian g) => Pathsum g -> Maybe (Pathsum g)
+controlledMaybe sop@(Pathsum a b c d e f)
+  | a == 2*d =
+    let shift   = shiftI 1
+        x       = ofVar $ IVar 0
+        e'      = (lift x)*(renameMonotonic shift e)
+        f'      = [lift x] ++ (map g . zip [1..] . map (renameMonotonic shift) $ f)
+        g (i,y) = (ofVar $ IVar i) + x*((ofVar $ IVar i) + y)
+    in
+      Just $ Pathsum a (b+1) (c+1) d e' f'
+  | otherwise = Nothing
 
 -- | Attempt to add two path sums. Only succeeds if the resulting sum is balanced
 --   and the dimensions match.
@@ -879,6 +884,19 @@ plusMaybe sop sop'
         shift x    = case x of
           PVar i -> PVar $ i + (pathVars sop)
           _      -> x
+
+-- | Construct a controlled path sum
+controlled :: (Eq g, Abelian g, Dyadic g) => Pathsum g -> Pathsum g
+controlled sop@(Pathsum a b c d e f)
+  | a == 2*d =
+    let x       = ofVar $ IVar 0
+        shift   = shiftI 1
+        e'      = (lift x)*(renameMonotonic shift e)
+        f'      = [lift x] ++ (map g . zip [1..] . map (renameMonotonic shift) $ f)
+        g (i,y) = (ofVar $ IVar i) + x*((ofVar $ IVar i) + y)
+    in
+      Pathsum a (b+1) (c+1) d e' f'
+  | otherwise = controlledGeneral sop
 
 -- | Construct a controlled path sum
 controlledGeneral :: (Eq g, Abelian g, Dyadic g) => Pathsum g -> Pathsum g
@@ -1036,9 +1054,11 @@ applyPControlled :: (Eq g, Abelian g, Dyadic g) => Pathsum g -> SBool Var -> [In
 applyPControlled g 0 xs sop = sop
 applyPControlled g 1 xs sop = applyOn g xs sop
 applyPControlled g pred xs sop = sop''' where
-  sop'   = sop { outDeg = outDeg sop + 1, outVals = outVals sop ++ [pred] }
+  sop'   = sop { outDeg = outDeg sop + 1,
+                 outVals = outVals sop ++ [pred] }
   sop''  = applyControlled g (outDeg sop) xs sop'
-  sop''' = sop'' { outVals = take (outDeg sop) (outVals sop'') }
+  sop''' = sop'' { outDeg = outDeg sop,
+                   outVals = take (outDeg sop) (outVals sop'') }
 
 -- | Drop a qubit
 discard :: Eq g => Int -> Pathsum g -> Pathsum g
