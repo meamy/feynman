@@ -55,6 +55,8 @@ instance IsString Var where
 instance Ord (Monomial Var repr) where
   compare = lexOrd
 
+instance MVar Var
+
 -- | Convenience function for the string representation of the 'i'th input variable
 ivar :: Int -> String
 ivar = show . IVar
@@ -91,6 +93,16 @@ isP _        = False
 isF :: Var -> Bool
 isF (FVar _) = True
 isF _        = False
+
+-- | Get the index of an input variable
+unI :: Var -> Int
+unI (IVar i) = i
+unI _        = error "Not an input variable"
+
+-- | Get the index of a path variable
+unP :: Var -> Int
+unP (PVar i) = i
+unP _        = error "Not a path variable"
 
 -- | Get the string of a free variable
 unF :: Var -> String
@@ -146,6 +158,11 @@ internalPaths :: Pathsum g -> [Var]
 internalPaths sop = [PVar i | i <- [0..pathVars sop - 1]] \\ outVars
   where outVars = Set.toList . Set.unions . map vars $ outVals sop
 
+-- | Retrieve the external path variables
+externalPaths :: Pathsum g -> [Var]
+externalPaths sop = intersect [PVar i | i <- [0..pathVars sop - 1]] outVars
+  where outVars = Set.toList . Set.unions . map vars $ outVals sop
+
 -- | Retrieve the free variables
 freeVars :: Pathsum g -> [String]
 freeVars sop = map unF . Set.toList . Set.filter isF . foldr (Set.union) Set.empty $ xs
@@ -171,6 +188,10 @@ dropPhase sop = sop { phasePoly = 0 }
 -- | (To be deprecated) Drops normalization
 dropAmplitude :: Pathsum g -> Pathsum g
 dropAmplitude sop = sop { sde = 0 }
+
+-- | Drops scalar factors
+dropScalar :: (Eq g, Num g) => Pathsum g -> Pathsum g
+dropScalar sop = sop { sde = 0, phasePoly = dropConstant $ phasePoly sop }
 
 -- | (For debugging) Returns the number of terms in a path sum
 numTerms :: Pathsum g -> Int
@@ -234,6 +255,12 @@ compute :: (Eq g, Num g) => [SBool String] -> Pathsum g
 compute xs = Pathsum 0 (Set.size fv) (length xs) 0 0 $ map (rename sub) xs
   where fv  = Set.unions $ map vars xs
         sub = ((Map.fromList [(v, IVar i) | (v, i) <- zip (Set.toList fv) [0..]])!)
+
+-- | Assigns a qubit by mapping |x> -> |psi>
+overwrite :: (Eq g, Num g) => Pathsum g -> Pathsum g
+overwrite ps
+  | inDeg ps /= 0 = error "Can't overwrite a state with an operator"
+  | otherwise     = ps { inDeg = outDeg ps }
 
 -- | Breaks the connection between inputs and outputs by mapping
 --   any input basis state to the maximally mixed state. Non-unitary
@@ -343,9 +370,21 @@ epsilon :: (Eq g, Abelian g) => Pathsum g
 epsilon = Pathsum 2 2 0 1 p []
   where p = lift $ ofVar (PVar 0) * (ofVar (IVar 0) + ofVar (IVar 1))
 
+-- | Sum up to 1
+unitsum :: (Eq g, Abelian g, Dyadic g) => Pathsum g
+unitsum = Pathsum 1 0 0 1 ((-constant (half * half)) + distribute half (ofVar (PVar 0))) []
+
+-- | Predicate --- evaluates to 0 or 1
+predicate :: (Eq g, Abelian g) => SBool Var -> Pathsum g
+predicate p = Pathsum 2 0 0 1 (lift $ ofVar (PVar 0) * (1 + p)) []
+
 {----------------------------
  Matrices
  ----------------------------}
+
+-- | Global phase gate
+gPhase :: (Eq g, Num g) => g -> Pathsum g
+gPhase t = Pathsum 0 0 0 0 (constant t) []
 
 -- | X gate
 xgate :: (Eq g, Num g) => Pathsum g
@@ -406,6 +445,10 @@ rkgate k = Pathsum 0 1 1 0 p [ofVar (IVar 0)]
 rzgate :: (Eq g, Abelian g, Dyadic g) => g -> Pathsum g
 rzgate theta = Pathsum 0 1 1 0 p [ofVar (IVar 0)]
   where p = distribute theta (ofVar (IVar 0))
+
+-- | e^{i\theta Z}
+zexpgate :: (Eq g, Abelian g, Dyadic g) => g -> Pathsum g
+zexpgate theta = rzgate theta <> gPhase (-half*theta)
 
 -- | H gate
 hgate :: (Eq g, Abelian g, Dyadic g) => Pathsum g
@@ -604,6 +647,13 @@ measureGate = Pathsum 2 2 2 1 (lift $ y * (x0 + x1)) [x0, x1]
         x1 = ofVar $ IVar 1
         y  = ofVar $ PVar 0
 
+-- | Choi matrix of reset
+resetGate :: (Eq g, Abelian g) => Pathsum g
+resetGate = Pathsum 2 2 2 1 (lift $ y * (x0 + x1)) [0, 0]
+  where x0 = ofVar $ IVar 0
+        x1 = ofVar $ IVar 1
+        y  = ofVar $ PVar 0
+
 -- | Applicative version of the Choi matrix.
 --
 --   Requires the index of the corresponding input and output
@@ -611,15 +661,6 @@ applyMeasure :: (Eq g, Abelian g, Dyadic g) => Int -> Int -> Pathsum g -> Pathsu
 applyMeasure i j (Pathsum s d o p pp ovals) = Pathsum (s+2) d o (p+1) pp' ovals where
   pp' = pp + (lift $ y * (ovals!!i + ovals!!j))
   y   = ofVar $ PVar p
-
--- | Apply measurement and leave the result in a collection of states defined
---   by values of a free variable
-applyMeasurePure :: (Eq g, Abelian g, Dyadic g) => Int -> Pathsum g -> Pathsum g
-applyMeasurePure i sop@(Pathsum s d o p pp ovals) = Pathsum (s+2) d o (p+1) pp' ovals' where
-  pp'    = pp + (lift $ y * (ovals!!i + m))
-  ovals' = let (a,b) = splitAt i ovals in a ++ (m:tail b)
-  y      = ofVar $ PVar p
-  m      = ofVar $ FVar (freshVar sop)
 
 -- | Trace out a qubit in a vectorized density matrix.
 --
@@ -634,6 +675,24 @@ traceOut i j sop@(Pathsum s d o p pp ovals) = sop .> embed epsilon (o-2) mp (\_ 
   mp 0 = i
   mp 1 = j
 
+applyReset :: (Eq g, Abelian g, Dyadic g) => Int -> Int -> Pathsum g -> Pathsum g
+applyReset i j (Pathsum s d o p pp ovals) = Pathsum (s+2) d o (p+1) pp' ovals' where
+  pp'         = pp + (lift $ y * (ovals!!i + ovals!!j))
+  y           = ofVar $ PVar p
+  ovals'      = resetAt j . resetAt i $ ovals
+  resetAt k l = take k l ++ [0] ++ drop (k+1) l
+
+-- | Trace out a qubit in a vectorized density matrix.
+traceMany :: (Eq g, Abelian g) => [(Int,Int)] -> Pathsum g -> Pathsum g
+traceMany xs sop@(Pathsum s d o p pp ovals) = Pathsum s' d o' p' pp' ovals' where
+  m = length xs
+  s' = s + 2*m
+  o' = length ovals'
+  p' = p + m
+  pp' = pp + (foldr (+) 0 $ map (\(i,(j,k)) -> lift $ (ofVar $ PVar i) * (ovals!!j + ovals!!k)) $ zip [p..] xs)
+  traced = Set.fromList . concatMap (\(i,j) -> [i,j]) $ xs
+  ovals' = snd . unzip . filter (\x -> not $ Set.member (fst x) traced) $ zip [0..] ovals
+  
 {----------------------------
  Bind, unbind, and subst
  ----------------------------}
@@ -651,6 +710,19 @@ bind = flip (foldl' go)
 close :: (Eq g, Abelian g) => Pathsum g -> Pathsum g
 close sop = bind (freeVars sop) sop
 
+-- | Sum over some collection of free variables in a path sum
+sumover :: (Foldable f, Eq g, Abelian g) => f String -> Pathsum g -> Pathsum g
+sumover = flip (foldl' go)
+  where go sop x =
+          let v = PVar $ pathVars sop in
+            sop { pathVars = (pathVars sop) + 1,
+                  phasePoly = subst (FVar x) (ofVar v) (phasePoly sop),
+                  outVals = map (subst (FVar x) (ofVar v)) (outVals sop) }
+
+-- | Close a path sum by suming over all free variables
+sumAll :: (Eq g, Abelian g) => Pathsum g -> Pathsum g
+sumAll sop = sumover (freeVars sop) sop
+
 -- | Unbind (instantiate) some collection of inputs
 unbind :: (Foldable f, Eq g, Abelian g) => f Int -> Pathsum g -> Pathsum g
 unbind xs (Pathsum a b c d e f) = Pathsum a (b - length xs) c d e' f' where
@@ -666,11 +738,15 @@ unbind xs (Pathsum a b c d e f) = Pathsum a (b - length xs) c d e' f' where
 open :: (Eq g, Abelian g) => Pathsum g -> Pathsum g
 open sop = unbind [0..(inDeg sop) - 1] sop
 
--- | Applies a substitution to variables
+-- | Applies a variable substitution throughout
 substVar :: (Eq g, Abelian g) => (Var -> Var) -> Pathsum g -> Pathsum g
-substVar sub (Pathsum a b c d e f) = Pathsum a b c d e' f' where
-  e' = rename sub e
-  f' = map (rename sub) f
+substVar sub ps = ps { phasePoly = rename sub (phasePoly ps),
+                        outVals   = map (rename sub) (outVals ps) }
+
+-- | Substitute a free variable with a symbolic Boolean expression throughout
+substFree :: (Eq g, Abelian g) => String -> SBool Var -> Pathsum g -> Pathsum g
+substFree v val ps = ps { phasePoly = subst (FVar v) val (phasePoly ps),
+                          outVals   = map (subst (FVar v) val) (outVals ps) }
 
 -- | Substitute a monomial with a symbolic Boolean expression throughout
 --
@@ -680,6 +756,15 @@ substitute :: (Eq g, Abelian g) => [Var] -> SBool Var -> Pathsum g -> Pathsum g
 substitute xs p (Pathsum a b c d e f) = Pathsum a b c d e' f' where
   e' = substMonomial xs p e
   f' = map (substMonomial xs p) f
+
+-- | Swaps two path variables
+swapVar :: (Eq g, Abelian g) => Int -> Int -> Pathsum g -> Pathsum g
+swapVar i j (Pathsum a b c d e f) = Pathsum a b c d e' f' where
+  e' = substMany sub e
+  f' = map (substMany sub) f
+  sub v | v == PVar i = ofVar $ PVar j
+        | v == PVar j = ofVar $ PVar i
+        | otherwise   = ofVar $ v
 
 {----------------------------
  Operators
@@ -794,11 +879,62 @@ plusMaybe sop sop'
           PVar i -> PVar $ i + (pathVars sop)
           _      -> x
 
--- | Construct the sum of two path sums. Raises an error if the sums are incompatible
-plus :: (Eq g, Abelian g) => Pathsum g -> Pathsum g -> Pathsum g
-plus sop sop' = case plusMaybe sop sop' of
-  Nothing    -> error "Incompatible path sums"
-  Just sop'' -> sop''
+-- | Construct a controlled path sum
+controlledGeneral :: (Eq g, Abelian g, Dyadic g) => Pathsum g -> Pathsum g
+controlledGeneral sop = go $ rebalance sop where
+  go (Pathsum a b c d e f) = Pathsum a (b+1) (c+1) d e' f' where
+    shift   = shiftI 1
+    x       = ofVar $ IVar 0
+    e'      = (lift x)*(renameMonotonic shift e) + nCorr
+    f'      = [lift x] ++ (map g . zip [1..] . map (renameMonotonic shift) $ f)
+    g (i,y) = (ofVar $ IVar i) + x*((ofVar $ IVar i) + y)
+    nCorr   =
+      let cnst = distribute (power (toInteger d) (-(half * half))) (1 + x)
+          tms  = [distribute half ((1 + x)*(ofVar $ PVar i)) | i <- [0..d-1]]
+      in
+        foldr (+) cnst tms
+
+-- | Construct a negatively controlled path sum
+negControlled :: (Eq g, Abelian g, Dyadic g) => Pathsum g -> Pathsum g
+negControlled sop = xgate <> (identity n) .> controlled sop .> xgate <> (identity m) where
+  n = inDeg sop
+  m = outDeg sop
+
+-- | Rebalances a sum over \(Z_{2^k}\) so that the normalization factor is \(sqrt{2}^{-k}\)
+rebalance :: (Eq g, Abelian g, Dyadic g) => Pathsum g -> Pathsum g
+rebalance sop@(Pathsum a _ _ d _ _)
+    | a < d  = (iterate (<> addA) sop)!!(d - a)
+    | a > d  = (iterate (<> addD) sop)!!(a - d)
+    | a == d = sop
+    where
+      addA = Pathsum 2 0 0 1 0 []
+      addD = Pathsum 1 0 0 2 e []
+      e = distribute (power 3 $ half * half) (ofVar $ PVar 0) +
+          distribute (half * half) (ofVar $ PVar 1) +
+          constant (-half)
+
+-- | Construct the sum of two path sums
+plus :: (Eq g, Abelian g, Dyadic g) => Pathsum g -> Pathsum g -> Pathsum g
+plus sop sop'
+  | inDeg sop  /= inDeg sop'  = error "Incompatible dimensions (plus)"
+  | outDeg sop /= outDeg sop' = error "Incompatible dimensions (plus)"
+  | otherwise                 = sumUp $ unify (rebalance sop) (rebalance sop') where
+
+      unify sop sop' = case compare (sde sop) (sde sop') of
+        LT -> (pump sop (sde sop' - sde sop), sop')
+        GT -> (sop, pump sop' (sde sop - sde sop'))
+        EQ -> (sop, sop')
+
+      sumUp (sop, sop') = Pathsum a b c d e f where
+        z = ofVar (PVar (d - 1))
+        a = sde sop
+        b = inDeg sop
+        c = outDeg sop
+        d = pathVars sop + 1
+        e = phasePoly sop + (lift z)*(phasePoly sop' - phasePoly sop)
+        f = map (\(a,b) -> (1 + z)*a + z*b) $ zip (outVals sop) (outVals sop')
+
+      pump sop k = foldr (\_ -> (<> unitsum)) sop $ replicate k ()
 
 -- | Compose two path sums in parallel
 tensor :: (Eq g, Num g) => Pathsum g -> Pathsum g -> Pathsum g
@@ -865,15 +1001,43 @@ embed sop n embedIn embedOut
       outs = map embedOut [0..mOut-1]
       outPerm = unpermutation $ ([0..mOut+n-1] \\ outs) ++ outs
 
--- | Applies an operator on a specific set of qubits
-applyGate :: (Eq g, Abelian g) => Pathsum g -> [Int] -> Pathsum g -> Pathsum g
-applyGate sop idx sop'
-  | inDeg sop /= outDeg sop = error "Can't apply non-square path sum"
-  | length idx /= inDeg sop = error "Indices to apply on don't match dimension"
-  | outDeg sop' < inDeg sop = error "Can't apply larger path sum to smaller one"
-  | otherwise               = sop' .> embed sop (outDeg sop' - inDeg sop) f f
-  where f = ((Map.fromList $ zip [0..] idx)!)
-  
+-- | Apply a pathsum representing a linear operator to a path sum on the given indices
+applyOn :: (Eq g, Abelian g) => Pathsum g -> [Int] -> Pathsum g -> Pathsum g
+applyOn g xs sop
+  | inDeg g /= outDeg g  = error "ApplyOn: input & output dimensions don't match"
+  | length xs /= inDeg g = error "ApplyOn: Index list not equal to in degree"
+  | outDeg sop < inDeg g = error "ApplyOn: Can't apply operator on a smaller space"
+  | otherwise            =
+    let assocI  = [(IVar i, (outVals sop)!!j) | (i,j) <- zip [0..] xs]
+        assocP  = [(PVar i, ofVar (PVar $ i + pathVars sop)) | i <- [0..pathVars g - 1]]
+        mp      = Map.fromList $ assocI ++ assocP
+        sub v   = Map.findWithDefault (ofVar v) v mp
+        pp      = phasePoly sop + (substMany sub $ phasePoly g)
+        ovg     = map (substMany sub) $ outVals g
+        ov     = go (zip [0..] $ outVals sop) (sortBy cmp $ zip xs ovg) where
+          cmp a b = compare (fst a) (fst b)
+          go xs [] = snd . unzip $ xs
+          go ((i,old):xs) ((j,new):ys) = case i == j of
+            True  -> new:go xs ys
+            False -> old:go xs ((j,new):ys)
+     in
+      sop { sde = sde sop + sde g,
+            pathVars = pathVars sop + pathVars g,
+            phasePoly = pp,
+            outVals = ov }
+
+-- | Apply a controlled pathsum
+applyControlled :: (Eq g, Abelian g, Dyadic g) => Pathsum g -> Int -> [Int] -> Pathsum g -> Pathsum g
+applyControlled g ctrl xs sop = applyOn (controlled g) (ctrl:xs) sop
+
+-- | Apply a pathsum controlled on a predicate
+applyPControlled :: (Eq g, Abelian g, Dyadic g) => Pathsum g -> SBool Var -> [Int] -> Pathsum g -> Pathsum g
+applyPControlled g 0 xs sop = sop
+applyPControlled g 1 xs sop = applyOn g xs sop
+applyPControlled g pred xs sop = discard (outDeg sop) $ controlledG where
+  controlledG = applyControlled g (outDeg sop) xs sop'
+  sop'        = sop { outDeg = outDeg sop + 1, outVals = outVals sop ++ [pred] }
+
 -- | Drop a qubit
 discard :: Eq g => Int -> Pathsum g -> Pathsum g
 discard i sop@(Pathsum a b c d e f) = Pathsum a b' c' d e f' where
@@ -892,7 +1056,7 @@ instance (Eq g, Num g) => Monoid (Pathsum g) where
   mempty  = Pathsum 0 0 0 0 0 []
   mappend = (<>)
 
-instance (Eq g, Abelian g) => Num (Pathsum g) where
+instance (Eq g, Abelian g, Dyadic g) => Num (Pathsum g) where
   (+)                          = plus
   (*)                          = (flip times)
   negate (Pathsum a b c d e f) = Pathsum a b c d (lift 1 + e) f
@@ -968,6 +1132,16 @@ matchHHInternal sop = do
   case v' of
     PVar _ -> return (v, v', p')
     _      -> mzero
+
+-- | Instances of the HH rule with free substitutions
+matchHHFree :: (Eq g, Periodic g) => Pathsum g -> [(Var, Var, SBool Var)]
+matchHHFree sop = do
+  (v, p)   <- matchHH sop
+  (v', p') <- take 1 $ solveForX p
+  let sop' = sop { phasePoly = lift (ofVar v * p) + phasePoly sop }
+  case v' of
+    FVar s | s `elem` freeVars sop' -> return (v, v', p')
+    _                               -> mzero
 
 -- | Solvable instance of the HH rule where \(f = 1 \oplus \prod_{x\in X} x\)
 matchHHProduct :: (Eq g, Periodic g) => Pathsum g -> [(Var, [Var])]
@@ -1054,6 +1228,10 @@ pattern HHLinear v v' p <- (matchHHLinear -> (v, v', p):_)
 pattern HHInternal :: (Eq g, Periodic g) => Var -> Var -> SBool Var -> Pathsum g
 pattern HHInternal v v' p <- (matchHHInternal -> (v, v', p):_)
 
+-- | Pattern synonym for free HH instances
+pattern HHFree :: (Eq g, Periodic g) => Var -> Var -> SBool Var -> Pathsum g
+pattern HHFree v v' p <- (matchHHFree -> (v, v', p):_)
+
 -- | Pattern synonym for HH instances where the polynomial is a product
 pattern HHProduct :: (Eq g, Periodic g) => Var -> [Var] -> Pathsum g
 pattern HHProduct v vs <- (matchHHProduct -> (v, vs):_)
@@ -1102,6 +1280,13 @@ applyHHSolved (PVar i) v p (Pathsum a b c d e f) = Pathsum a b c (d-1) e' f'
           | j > i     = PVar $ j - 1
           | otherwise = PVar $ j
         varShift v = v
+
+-- | Apply a free HH rule. Does not check if the instance is valid
+applyHHFree :: (Eq g, Abelian g) => Var -> Var -> SBool Var -> Pathsum g -> Pathsum g
+applyHHFree (PVar i) v p (Pathsum a b c d e f) = Pathsum a b c d (e' + pr) f'
+  where e' = subst v p . remVar (PVar i) $ e
+        pr = lift $ ofVar (PVar i) * (ofVar v + p)
+        f' = map (subst v p) f
 
 -- | Apply an HH product rule. Does not check if the instance is valid
 applyHHProduct :: (Eq g, Abelian g) => Var -> [Var] -> Pathsum g -> Pathsum g
@@ -1193,6 +1378,18 @@ abstractMono m (Pathsum a b c d e f) = Pathsum a' b c (d + 2) e' f' where
  Reduction procedures
  --------------------------}
 
+-- | Canonicalizes a path sum with respect to the Variable rule
+canonicalizeKet :: (Eq g, Abelian g) => Pathsum g -> Pathsum g
+canonicalizeKet sop = go sop 0 0 where
+  go sop i j | i >= outDeg sop   = sop
+             | j >= pathVars sop = sop
+             | otherwise         = case filter (cond j) . solveForX $ (outVals sop)!!i of
+                 []             -> go sop (i+1) j
+                 ((PVar k),p):_ ->
+                   go (swapVar j k $ applyVar (PVar k) (p + ofVar (PVar k)) sop) (i+1) (j+1)
+
+  cond j (v,p) = isP v && unP v >= j
+
 -- | Performs basic simplifications
 simplify :: (Eq g, Periodic g, Dyadic g) => Pathsum g -> Pathsum g
 simplify sop = case sop of
@@ -1212,6 +1409,7 @@ grind sop = case sop of
   Omega y p      -> grind $ applyOmega y p sop
   HHLinear y z p -> grind $ applyHHSolved y z p sop
   HHSolved y z p -> grind $ applyHHSolved y z p sop
+  HHFree y z p   -> grind $ applyHHFree y z p sop
   Subproduct y   -> grind $ applySubproduct y sop
   _              -> sop
 

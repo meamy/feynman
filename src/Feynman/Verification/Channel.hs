@@ -121,7 +121,7 @@ applyPrimitive gate = case gate of
     i    <- findOrAlloc x
     n    <- numQubits
     toMixed
-    let op = grind . applyGate (epsilon .> fresh <> fresh) [n+i, n-1-i]
+    let op = grind . applyOn (epsilon .> fresh <> fresh) [n+i, n-1-i]
     modify $ \s -> s { sop = op $ sop s }
   _       -> do
     args <- mapM findOrAlloc $ getArgs gate
@@ -129,8 +129,8 @@ applyPrimitive gate = case gate of
     b    <- gets mixed
     let op = let u = unitaryAction gate in
           case b of
-            True  -> applyGate u (map (n+) args) . applyGate (conjugate u) (map (n-1-) args)
-            False -> applyGate u args
+            True  -> applyOn u (map (n+) args) . applyOn (conjugate u) (map (n-1-) args)
+            False -> applyOn u args
     modify $ \s -> s { sop = op $ sop s }
 
 -- | Simulates a circuit in a context
