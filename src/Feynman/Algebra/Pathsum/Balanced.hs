@@ -34,6 +34,7 @@ import qualified Feynman.Util.Unicode as U
 import Feynman.Algebra.Base
 import Feynman.Algebra.Polynomial (degree)
 import Feynman.Algebra.Polynomial.Multilinear
+import Feynman.Algebra.Polynomial.Univariate (Cyclotomic, unity, constCyc)
 
 {-----------------------------------
  Variables
@@ -1429,16 +1430,37 @@ normalizeClifford sop = go $ sop .> hLayer .> hLayer where
     _                -> sop
 
 {--------------------------
- Equivalence
+ Predicates
  --------------------------}
 
 -- | Checks whether two arbitrary path sums are equal by vectorizing them
 (~~) :: (Eq g, Periodic g, Dyadic g) => Pathsum g -> Pathsum g -> Bool
-(~~) a b = grind (vectorize a) == grind (vectorize b)
+(~~) a b = f a == f b where
+  f = canonicalizeKet . grind . vectorize
 
 -- | Checks whether two arbitrary path sums are equal up to global phase
 (~~*) :: (Eq g, Periodic g, Dyadic g) => Pathsum g -> Pathsum g -> Bool
-(~~*) a b = grind (vectorize (a <> dagger a)) == grind (vectorize (b <> dagger b))
+(~~*) a b = dropScalar (f a) == dropScalar (f b) where
+  f = canonicalizeKet . grind . vectorize
+
+-- | Checks identity by checking inputs iteratively
+isIdentity :: (Eq g, Periodic g, Dyadic g) => Pathsum g -> Bool
+isIdentity sop
+  | isTrivial sop = True
+  | otherwise     = case inDeg sop of
+      0 -> False
+      i -> let ii = identity (i-1)
+               p0 = (grind $ ii <> ket [0] .> sop .> ii <> bra [0])
+               p1 = (grind $ ii <> ket [1] .> sop .> ii <> bra [1])
+           in
+             isIdentity p0 && isIdentity p1
+
+-- | Checks whether a state is the density matrix of a pure state by computing the purity
+isPure :: (Eq g, Periodic g, Dyadic g) => Pathsum g -> Bool
+isPure sop
+  | inDeg sop /= outDeg sop = False
+  | otherwise               = purity == identity 0 where
+      purity = grind $ trace $ sop .> sop
 
 {--------------------------
  Simulation
@@ -1565,23 +1587,86 @@ ssimulate o sop i = go $ ket (map constant i) .> sop .> bra (map constant o) whe
       in
         (go p0) + (go p1)
 
--- | Checks identity by checking inputs iteratively
-isIdentity :: (Eq g, Periodic g, Dyadic g) => Pathsum g -> Bool
-isIdentity sop
-  | isTrivial sop = True
-  | otherwise     = case inDeg sop of
-      0 -> False
-      i -> let p0 = (grind $ identity (i-1) <> ket [0] .> sop .> identity (i-1) <> bra [0])
-               p1 = (grind $ identity (i-1) <> ket [1] .> sop .> identity (i-1) <> bra [1])
-           in
-             isIdentity p0 && isIdentity p1
+{--------------------------
+ Exact simulation
+ --------------------------}
 
--- | Checks whether a state is the density matrix of a pure state by computing the purity
-isPure :: (Eq g, Periodic g, Dyadic g) => Pathsum g -> Bool
-isPure sop
-  | inDeg sop /= outDeg sop = False
-  | otherwise               = purity == identity 0 where
-      purity = grind $ trace $ sop .> sop
+-- | Gets the magnitude of the paths
+pathMagnitudeExact :: Pathsum DMod2 -> Cyclotomic DyadicRational
+pathMagnitudeExact ps = go (sde ps) where
+  go k | k `mod` 2 == 1 = (unity 8 1 + unity 8 7) * go (k+1)
+       | k <= 0         = constCyc $ dyadic (1 `shiftL` (abs k `div` 2)) 0
+       | otherwise      = constCyc $ dyadic 1 (k `div` 2)
+
+-- | Gets the (global) phase of the paths
+pathPhaseExact :: Pathsum DMod2 -> Cyclotomic DyadicRational
+pathPhaseExact ps = unity (1 `shiftL` (denomExp c + 1)) (numer c) where
+  c = unpack . getConstant $ phasePoly ps
+
+-- | Simulates a pathsum on a given input
+simulateExact :: Pathsum DMod2 -> [FF2] -> Map [FF2] (Cyclotomic DyadicRational)
+simulateExact sop xs = go $ sop * ket (map constant xs)
+  where go      = go' . grind
+        go' ps  = case ps of
+          (Pathsum k 0 _ 0 p xs) ->
+            let phase     = pathPhaseExact ps
+                magnitude = pathMagnitudeExact ps
+            in
+              Map.singleton (map getConstant xs) (magnitude * phase)
+          (Pathsum k 0 n i p xs) ->
+            let (p0, p1) = expand ps (PVar $ 0) in
+              Map.unionWith (+) (go p0) (go p1)
+          _                      -> error "Incompatible dimensions"
+
+-- | Evaluates a pathsum on a given input and output
+amplitudeExact :: [FF2] -> Pathsum DMod2 -> [FF2] -> Cyclotomic DyadicRational
+amplitudeExact o sop i = (simulateExact (bra (map constant o) * sop) i)![]
+
+-- | Performs a strong simulation using set cover based methods
+ssimulateExact :: [FF2] -> Pathsum DMod2 -> [FF2] -> Cyclotomic DyadicRational
+ssimulateExact o sop i = go $ ket (map constant i) .> sop .> bra (map constant o) where
+  order (a,x)   = denomExp (unpack a) + degree x
+
+  nonCliffTms v =
+    let f (a,x) = Set.member v (vars x) && order (a,x) >= 3 in
+      length . filter f . toTermList
+
+  greedySelect p =
+    let xs = [(nonCliffTms v p, v) | v <- Set.toList (vars p)] in
+      snd . maximumBy (\a b -> compare (fst a) (fst b)) $ xs
+
+  go      = go' . simplify
+  go' sop = case sop of
+    (Pathsum k 0 0 0 p []) ->
+      let phase     = pathPhaseExact sop
+          magnitude = pathMagnitudeExact sop
+      in
+        magnitude * phase
+    (Pathsum k 0 0 n p []) ->
+      let v       = greedySelect p
+          (p0,p1) = expand sop v
+      in
+        (go p0) + (go p1)
+
+-- | Evaluates a scalar pathsum
+--
+--   Also produces the number of paths explored
+evalScalarExact :: Pathsum DMod2 -> (Cyclotomic DyadicRational, Int)
+evalScalarExact = go
+  where go      = go' . grind
+        go' ps  = case ps of
+          (Pathsum k 0 0 0 p []) ->
+            let phase     = pathPhaseExact ps
+                magnitude = pathMagnitudeExact ps
+            in
+              (magnitude * phase, 0)
+          (Pathsum k 0 0 i p []) ->
+            let (p0, p1) = expand ps (PVar $ i-1)
+                (p0',n0) = go p0
+                (p1',n1) = go p1
+            in
+              (p0' + p1', 2+n0+n1)
+          _                      -> error "Incompatible dimensions"
 
 {--------------------------
  Testing
