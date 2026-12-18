@@ -22,6 +22,7 @@ multiplicative and additive "parity" basis.
 module Feynman.Algebra.Polynomial.Multilinear(
   Elim(..),
   Monomial(..),
+  MVar,
   PowerProduct,
   Parity,
   Multilinear,
@@ -130,6 +131,9 @@ newtype Monomial v (repr :: Repr) = Monomial { getVars :: Set v } deriving (Eq)
 type PowerProduct v = Monomial v 'Mult
 type Parity v       = Monomial v 'Add
 
+-- | Type class for variables in multilinear polynomials
+class (Ord v, Ord (PowerProduct v)) => MVar v
+
 -- | Lexicographic ordering
 lexOrd :: Ord v => Monomial v repr -> Monomial v repr -> Ordering
 lexOrd m n = compare (getVars m) (getVars n)
@@ -153,6 +157,8 @@ lexdegOrd m n = case grevlexOrd (Monomial mx) (Monomial nx) of
 -- | Default instance of order monomials
 instance Ord (Monomial String repr) where
   compare = grevlexOrd
+
+instance MVar String
 
 instance Degree (Monomial v repr) where
   {-# INLINABLE degree #-}

@@ -14,7 +14,10 @@ module Feynman.Algebra.Polynomial.Univariate(
   constant,
   (*|),
   primitiveRoot,
-  evaluate
+  unity,
+  constCyc,
+  evaluate,
+  conj
   )
 where
 
@@ -138,8 +141,20 @@ reduceOrder (Cyc m c) = Cyc m' c''
 primitiveRoot :: Num r => Integer -> Cyclotomic r
 primitiveRoot i = Cyc i var
 
+-- | Construct the root of unity \(e^{2\pi i j/i}\)
+unity :: (Eq r, Num r) => Integer -> Integer -> Cyclotomic r
+unity i j = reduceOrder $ Cyc i (var^j)
+
+-- | Construct the root of unity \(e^{2\pi i j/i}\)
+constCyc :: (Eq r, Num r) => r -> Cyclotomic r
+constCyc a = Cyc 1 $ constant a
+
 -- | Convert to a complex number
 evaluate :: (Real r, RealFloat f) => Cyclotomic r -> Complex f
 evaluate (Cyc m p) = Map.foldrWithKey f (0.0 :+ 0.0) $ getCoeffs p
   where f root coeff = (mkPolar (realToFrac coeff) (expnt root) +)
         expnt root   = 2.0*pi*(fromInteger root)/(fromInteger m)
+
+-- | Conjugate a cyclotomic
+conj :: (Eq r, Num r) => Cyclotomic r -> Cyclotomic r
+conj (Cyc m p) = Cyc m . Univariate $ Map.mapKeys (m-) (getCoeffs p)
