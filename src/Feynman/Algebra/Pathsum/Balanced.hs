@@ -758,8 +758,8 @@ substitute xs p (Pathsum a b c d e f) = Pathsum a b c d e' f' where
   f' = map (substMonomial xs p) f
 
 -- | Swaps two path variables
-swapVar :: (Eq g, Abelian g) => Int -> Int -> Pathsum g -> Pathsum g
-swapVar i j (Pathsum a b c d e f) = Pathsum a b c d e' f' where
+swapPaths :: (Eq g, Abelian g) => Int -> Int -> Pathsum g -> Pathsum g
+swapPaths i j (Pathsum a b c d e f) = Pathsum a b c d e' f' where
   e' = substMany sub e
   f' = map (substMany sub) f
   sub v | v == PVar i = ofVar $ PVar j
@@ -1034,9 +1034,10 @@ applyControlled g ctrl xs sop = applyOn (controlled g) (ctrl:xs) sop
 applyPControlled :: (Eq g, Abelian g, Dyadic g) => Pathsum g -> SBool Var -> [Int] -> Pathsum g -> Pathsum g
 applyPControlled g 0 xs sop = sop
 applyPControlled g 1 xs sop = applyOn g xs sop
-applyPControlled g pred xs sop = discard (outDeg sop) $ controlledG where
-  controlledG = applyControlled g (outDeg sop) xs sop'
-  sop'        = sop { outDeg = outDeg sop + 1, outVals = outVals sop ++ [pred] }
+applyPControlled g pred xs sop = sop''' where
+  sop'   = sop { outDeg = outDeg sop + 1, outVals = outVals sop ++ [pred] }
+  sop''  = applyControlled g (outDeg sop) xs sop'
+  sop''' = sop'' { outVals = take (outDeg sop) (outVals sop'') }
 
 -- | Drop a qubit
 discard :: Eq g => Int -> Pathsum g -> Pathsum g
@@ -1383,10 +1384,12 @@ canonicalizeKet :: (Eq g, Abelian g) => Pathsum g -> Pathsum g
 canonicalizeKet sop = go sop 0 0 where
   go sop i j | i >= outDeg sop   = sop
              | j >= pathVars sop = sop
-             | otherwise         = case filter (cond j) . solveForX $ (outVals sop)!!i of
+             | otherwise         =
+               case filter (cond j) . solveForX $ (outVals sop)!!i of
                  []             -> go sop (i+1) j
                  ((PVar k),p):_ ->
-                   go (swapVar j k $ applyVar (PVar k) (p + ofVar (PVar k)) sop) (i+1) (j+1)
+                   let sop' = applyVar (PVar k) (p + ofVar (PVar k)) sop in
+                     go (swapPaths j k sop') (i+1) (j+1)
 
   cond j (v,p) = isP v && unP v >= j
 
