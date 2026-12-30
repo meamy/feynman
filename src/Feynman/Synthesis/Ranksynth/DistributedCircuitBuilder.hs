@@ -13,6 +13,7 @@ import Feynman.Synthesis.Ranksynth.BeamSearch
 import Feynman.Synthesis.Ranksynth.DistributedSynthesis
 import Feynman.Synthesis.Ranksynth.Report
 import Feynman.Synthesis.Ranksynth.PooledSynthesis (PoolSettings(..), BarrierMode(..))
+import Feynman.Synthesis.Ranksynth.AncillaSchedule (isBellAncilla, maxAncillasInUse)
 import Feynman.Synthesis.Ranksynth.HBoundarySynthesis
   (HBoundarySettings(..), linearizeCliffords, prepareHBoundary,
    synthesizeHBoundaryPrepared, hBoundaryCost, hBoundaryReport)
@@ -58,7 +59,7 @@ reorderForSplit ids ordered a =
    MethodOps collects everything that depends on the synthesis method, so the
    algebraic search is written once: AlgebraicSearch and LegacyAlgebraicSearch
    run it with 'generalizedOps' and 'legacyOps'. The H-boundary pipeline
-   (generalized ranksynth Sections 3, 3.1 and 3.2) is a third MethodOps,
+   (generalized ranksynth Sections 3, 3.1, 3.2 and 4) is a third MethodOps,
    built by 'hBoundaryOps'. -}
 
 data MethodOps = MethodOps
@@ -95,13 +96,13 @@ generalizedOps, legacyOps :: MethodOps
 generalizedOps = methodOps GeneralizedRank
 legacyOps      = methodOps BlockULDU
 
--- | Generalized ranksynth Sections 3, 3.1 and 3.2 as a MethodOps:
+-- | Generalized ranksynth Sections 3, 3.1, 3.2 and 4 as a MethodOps:
 --   Swap / CZ folded into the blocks, the ancilla pool with the Section 3
 --   rule at every H, the global share plan (Sec. 3.1) and relaxed chunk
---   targets (Sec. 3.2). 'ids' is the scoring qubit order (Map.keys of the
+--   targets (Sec. 3.2), and the ancilla schedule (Sec. 4). 'ids' is the scoring qubit order (Map.keys of the
 --   qubit index map); split-independent work is done once in 'prep'.
 --   The search score counts ebits only (no Gray synthesis) and never uses
---   the global plan, which depends on the split. moSynth and moReport use
+--   the global plan or the schedule, which depend on the split. moSynth and moReport use
 --   'cfg' as is, so the plan applies to the chosen split only, and the final
 --   ebit count can differ from the search score (with GlobalBest it is never
 --   higher). Held ancillas can cover part
@@ -109,9 +110,10 @@ legacyOps      = methodOps BlockULDU
 hBoundaryOps :: HBoundarySettings -> [ID] -> [Primitive] -> MethodOps
 hBoundaryOps cfg ids circ = MethodOps
   { moMethod      = GeneralizedRank
-  , moLabel       = "H-boundary rank pipeline (generalized ranksynth Sec. 3 / 3.1 / 3.2)"
+  , moLabel       = "H-boundary rank pipeline (generalized ranksynth Sec. 3 / 3.1 / 3.2 / 4)"
   , moCostName    = "H-boundary rank: search without global plan, final plan "
                     ++ show (hbGlobalPlan cfg) ++ ", relax " ++ show (hbRelaxH cfg)
+                    ++ ", schedule " ++ show (hbSchedule cfg)
   , moSynth       = \c ids0 _ -> synthesizeHBoundaryPrepared cfg (prepareHBoundary ids c) ids0
   , moCost        = \_ _ ids0 -> hBoundaryCost searchCfg prep ids0
   , moLinearBound = False
@@ -119,7 +121,7 @@ hBoundaryOps cfg ids circ = MethodOps
   }
   where
     prep      = prepareHBoundary ids circ
-    searchCfg = cfg { hbGlobalPlan = GlobalOff }
+    searchCfg = cfg { hbGlobalPlan = GlobalOff, hbSchedule = ScheduleOff }
 
 -- | The pool settings carried in the split-search settings. The barrier
 --   rule set here is the original one; 'HBoundarySynthesis' replaces it with
@@ -141,6 +143,7 @@ hBoundarySettingsOf s = HBoundarySettings
   , hbGlobalPlan  = ssHGlobalPlan s
   , hbGlobalLimit = ssHGlobalLimit s
   , hbRelaxH      = ssHRelaxH s
+  , hbSchedule    = ssHSchedule s
   }
 
 -- | Ebits of the linear part alone under generalized rank synthesis:
@@ -263,23 +266,6 @@ seedLabel s
 
 partitionsOf :: [ID] -> [ID] -> Map ID Int
 partitionsOf ids0 ids1 = Map.fromList ([ (q, 0) | q <- ids0 ] ++ [ (q, 1) | q <- ids1 ])
-
--- | Bell-pair ancillas introduced by distribution (bellA*, bellB*, bellL*, bellP*).
--- Same prefix test verifyDist uses.
-isBellAncilla :: ID -> Bool
-isBellAncilla q = take 4 q == "bell"
-
--- | Peak number of simultaneously live Bell-pair ancillas in a distributed
--- circuit. An ancilla is live from its first gate until its Reset, even after
--- measurement (it still holds a qubit and may be read as a classical control).
--- An ID reused after Reset starts a new live interval.
-maxAncillasInUse :: [Primitive] -> Int
-maxAncillasInUse = snd . foldl' step (Set.empty, 0)
-  where
-    step (live, peak) gate = case gate of
-      Reset q | isBellAncilla q -> (Set.delete q live, peak)
-      _ -> let live' = foldr Set.insert live (filter isBellAncilla (getArgs gate))
-           in  live' `seq` (live', max peak (Set.size live'))
 
 reportAncillas :: [Primitive] -> IO ()
 reportAncillas circ =
@@ -415,7 +401,7 @@ buildDistributedCircuit numParts qubits circ =
                  , ssUseCNOTSeed = False
                  }
 
--- | Generalized ranksynth Sections 3, 3.1 and 3.2:
+-- | Generalized ranksynth with ancilla optimization:
 buildDistributedCircuitHBoundary :: Int -> [ID] -> [Primitive] -> IO [Primitive]
 buildDistributedCircuitHBoundary = buildDistributedCircuitWith HBoundarySearch hBoundarySearchSettings
 
@@ -431,4 +417,5 @@ hBoundarySearchSettings = defaultSplitSearchSettings
   , ssHGlobalPlan  = GlobalForced     -- Section 3.1, final circuit and report only
   , ssHGlobalLimit = 512            -- above this many phase terms, 3.1 is skipped
   , ssHRelaxH      = RelaxOn        -- Section 3.2
+  , ssHSchedule    = ScheduleSplit  -- Section 4 (ScheduleOff: previous behaviour)
   }

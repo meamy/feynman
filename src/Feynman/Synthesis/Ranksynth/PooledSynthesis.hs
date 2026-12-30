@@ -20,6 +20,8 @@ module Feynman.Synthesis.Ranksynth.PooledSynthesis
   , RelaxView(..)
   , RelaxHook
   , synthesizePooledSegsFull
+  , PoolTrace
+  , synthesizePooledSegsTraced
   , synthesizePooled
   , pooledCost
   , pooledExamples
@@ -354,7 +356,15 @@ data PoolState = PoolState
   , stKeys  :: Map.Map Int (F2Vec -> F2Vec)
     -- ^ per chunk whose phases a 'RelaxHook' rewrote: new parity -> the
     --   parity the 'PhasePlacement' knows
+  , stTrace :: PoolTrace
+    -- ^ segments synthesized so far, newest first
   }
+
+-- | What a pooled run decided: every segment as it was synthesized (after a
+--   'RelaxHook'), and for a phase chunk the QPU of each of its 'segPhases'
+--   (True = QPU0; empty for a barrier). It does not depend on the gates, so
+--   reading it never runs the Gray synthesis.
+type PoolTrace = [(Segment, [Bool])]
 
 -- | What a 'RelaxHook' sees at a chunk that is followed by a barrier and
 --   another chunk. All vectors are over the data wires ('ids' order).
@@ -394,7 +404,16 @@ synthesizePooledSegsFull :: PoolSettings -> PhasePlacement -> Maybe RelaxHook
                          -> [ID] -> [Segment] -> [ID]
                          -> ([Primitive], Int, PoolStats)
 synthesizePooledSegsFull cfg placement relax ids segs ids0 =
-  go (PoolState [] [] 0 0 noStats Map.empty) (zip [0 ..] (map decorate segs))
+  let (gates, ebits, stats, _) = synthesizePooledSegsTraced cfg placement relax ids segs ids0
+  in (gates, ebits, stats)
+
+-- | 'synthesizePooledSegsFull' that also returns the decisions of the run,
+--   the input of the ancilla scheduler (Section 4, 'AncillaSchedule').
+synthesizePooledSegsTraced :: PoolSettings -> PhasePlacement -> Maybe RelaxHook
+                           -> [ID] -> [Segment] -> [ID]
+                           -> ([Primitive], Int, PoolStats, PoolTrace)
+synthesizePooledSegsTraced cfg placement relax ids segs ids0 =
+  go (PoolState [] [] 0 0 noStats Map.empty []) (zip [0 ..] (map decorate segs))
   where
     nw       = length ids
     side0Set = Set.fromList ids0
@@ -430,14 +449,15 @@ synthesizePooledSegsFull cfg placement relax ids segs ids0 =
       let final = stHeld0 st ++ stHeld1 st
       in ( concatMap disentangle final
          , stEbits st
-         , (stStats st) { pstAtEnd = length final } )
+         , (stStats st) { pstAtEnd = length final }
+         , reverse (stTrace st) )
     go st ((k, s0) : rest0) =
       let (s, rest, st0) = relaxAt st s0 rest0
           (gates, st') = case s of
             DPP seg _ _  -> stepPP st0 k s seg (map snd rest)
             DBarrier seg -> stepBarrier st0 seg
-          (more, total, stats) = go st' rest
-      in (gates ++ more, total, stats)
+          (more, total, stats, trace) = go st' rest
+      in (gates ++ more, total, stats, trace)
 
     -- Section 3.2: let the hook change this chunk and the next one.
     relaxAt st s rest = case (relax, s, rest) of
@@ -468,12 +488,14 @@ synthesizePooledSegsFull cfg placement relax ids segs ids0 =
                       { pstRotations = pstRotations (stStats st) + length rot0 + length rot1
                       , pstDropped   = pstDropped (stStats st) + length ev0 + length ev1 }
         in ( rot0 ++ rot1 ++ concatMap disentangle (ev0 ++ ev1) ++ segGates seg
-           , st { stHeld0 = keep0, stHeld1 = keep1, stStats = stats } )
+           , st { stHeld0 = keep0, stHeld1 = keep1, stStats = stats
+                , stTrace = (seg, []) : stTrace st } )
       ClearLocal ->
         let (revChunks, h0, h1, stats) =
               foldl' clearGate ([], stHeld0 st, stHeld1 st, stStats st) (segGates seg)
         in ( concat (reverse revChunks)
-           , st { stHeld0 = h0, stHeld1 = h1, stStats = stats } )
+           , st { stHeld0 = h0, stHeld1 = h1, stStats = stats
+                , stTrace = (seg, []) : stTrace st } )
 
     -- Section 3, steps 1-6, for one barrier gate: clear every wire the gate
     -- changes, then apply the gate. Chunks are collected newest first.
@@ -572,7 +594,7 @@ synthesizePooledSegsFull cfg placement relax ids segs ids0 =
                                , pstCapped  = pstCapped (stStats st) + n0 + n1 }
           st'   = st { stHeld0 = keep0, stHeld1 = keep1
                      , stNext = base + k0 + k1, stEbits = stEbits st + k0 + k1
-                     , stStats = stats }
+                     , stStats = stats, stTrace = (seg, gsOnQpu0 plan) : stTrace st }
       in (gates, st')
 
     -- Forced placement without an entry: a side where the term is free.

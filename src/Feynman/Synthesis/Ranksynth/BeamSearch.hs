@@ -21,11 +21,12 @@ module Feynman.Synthesis.Ranksynth.BeamSearch
   , SplitProblem(..)
   , GlobalPlanMode(..)
   , RelaxMode(..)
+  , ScheduleMode(..)
   ) where
 
 import Feynman.Core (Block, Vertex(..), Primitive, ID)
 import qualified Feynman.Synthesis.HypergraphPartition.PartitionConfigs as Cfg
-import Feynman.Synthesis.Ranksynth.HBoundarySynthesis (GlobalPlanMode(..), RelaxMode(..))
+import Feynman.Synthesis.Ranksynth.HBoundarySynthesis (GlobalPlanMode(..), RelaxMode(..), ScheduleMode(..))
 
 import Data.List (mapAccumL, minimumBy, sortBy)
 import Data.Ord (comparing)
@@ -243,11 +244,12 @@ data SplitSearchSettings = SplitSearchSettings
   , ssPoolMaxHeld        :: Maybe Int  -- step 3: max ancillas kept per QPU across a chunk end
   , ssPoolLookahead      :: Int        -- step 4: future chunks checked for usefulness (0 = off)
   , ssPoolHorizon        :: Int        -- segments followed when measuring a window
-    -- HBoundarySearch only (generalized ranksynth, Sections 3, 3.1 and 3.2).
+    -- HBoundarySearch only (generalized ranksynth, Sections 3, 3.1, 3.2 and 4).
   , ssHClearLocal        :: Bool            -- Sec. 3 barrier rule (False: original evict rule)
   , ssHGlobalPlan        :: GlobalPlanMode  -- Sec. 3.1 single matroid problem over all blocks
   , ssHGlobalLimit       :: Int             -- skip the global plan above this many phase terms
   , ssHRelaxH            :: RelaxMode       -- Sec. 3.2 relaxed chunk targets before a barrier
+  , ssHSchedule          :: ScheduleMode    -- Sec. 4 ancilla schedule of the final circuit
   }
 
 defaultSplitSearchSettings :: SplitSearchSettings
@@ -270,6 +272,7 @@ defaultSplitSearchSettings = SplitSearchSettings
   , ssHGlobalPlan        = GlobalBest
   , ssHGlobalLimit       = 512
   , ssHRelaxH            = RelaxBest
+  , ssHSchedule          = ScheduleSplit
   }
 
 -- | Everything every strategy needs: the circuit, its wire numbering and the seed split.

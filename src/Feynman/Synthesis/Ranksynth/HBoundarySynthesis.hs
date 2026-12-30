@@ -2,6 +2,7 @@ module Feynman.Synthesis.Ranksynth.HBoundarySynthesis
   ( -- * Settings
     GlobalPlanMode(..)
   , RelaxMode(..)
+  , ScheduleMode(..)
   , HBoundarySettings(..)
   , defaultHBoundarySettings
     -- * Section 3.1: swaps and variables
@@ -27,6 +28,7 @@ module Feynman.Synthesis.Ranksynth.HBoundarySynthesis
     -- * Checks
   , simulateEquivalent
   , hBoundaryExamples
+  , scheduleExamples
   , hBoundaryTests
   ) where
 
@@ -34,6 +36,7 @@ import Feynman.Core (Primitive(..), ID, Angle(..), getArgs)
 import Feynman.Algebra.Linear
 import Feynman.Synthesis.Ranksynth.DistributedSynthesis (verifyDist)
 import Feynman.Synthesis.Ranksynth.PooledSynthesis
+import Feynman.Synthesis.Ranksynth.AncillaSchedule
 
 import Data.Bits (popCount, testBit, complementBit, clearBit, setBit, shiftR)
 import Data.Complex (Complex(..), conjugate, magnitude, mkPolar)
@@ -71,6 +74,8 @@ data HBoundarySettings = HBoundarySettings
   , hbGlobalPlan  :: GlobalPlanMode  -- ^ Section 3.1 single matroid problem
   , hbGlobalLimit :: Int             -- ^ skip the global plan above this many phase terms
   , hbRelaxH      :: RelaxMode       -- ^ Section 3.2 relaxed chunk targets
+  , hbSchedule    :: ScheduleMode    -- ^ Section 4 order of shares and phases (fewer ancillas);
+                                     --   needs hbClearLocal = True
   } deriving (Show)
 
 defaultHBoundarySettings :: HBoundarySettings
@@ -80,6 +85,7 @@ defaultHBoundarySettings = HBoundarySettings
   , hbGlobalPlan  = GlobalBest
   , hbGlobalLimit = 512
   , hbRelaxH      = RelaxBest
+  , hbSchedule    = ScheduleSplit
   }
 
 poolFor :: HBoundarySettings -> PoolSettings
@@ -376,21 +382,34 @@ data HBResult = HBResult
   , hrCandidates :: [(String, Int)] -- ^ every placement tried, with its ebits
   , hrPlan       :: Maybe GlobalPlan  -- ^ the plan of the winning run
   , hrRelaxed    :: Bool              -- ^ the winning run used Section 3.2
+  , hrSchedule   :: Maybe Schedule    -- ^ Section 4 schedule of the winning run ('hrGates' and
+                                      --   'hrEbits' are taken from it); Nothing for 'ScheduleOff'
+  , hrPoolGates  :: [Primitive]       -- ^ the winning run before scheduling
   }
 
 -- | Synthesis for the split with QPU0 wires 'ids0' (all other wires of
 --   'hpIds' are on QPU1).
 hBoundaryDetailed :: HBoundarySettings -> HBPrepared -> [ID] -> HBResult
 hBoundaryDetailed cfg prep ids0 =
-  HBResult { hrGates = gates, hrEbits = ebits, hrStats = stats
+  HBResult { hrGates = maybe poolGates scGates sched
+           , hrEbits = ebitsOf best, hrStats = stats
            , hrChoice = name
-           , hrCandidates = [ (n, e) | (n, _, _, (_, e, _)) <- results ]
-           , hrPlan = planW, hrRelaxed = relaxedW }
+           , hrCandidates = [ (n, ebitsOf c) | c@(n, _, _, _, _) <- results ]
+           , hrPlan = planW, hrRelaxed = relaxedW
+           , hrSchedule = sched, hrPoolGates = poolGates }
   where
     ids  = hpIds prep
     mode = hbGlobalPlan cfg
     hook r = if r then Just (relaxHook ids) else Nothing
-    run r pl = synthesizePooledSegsFull (poolFor cfg) pl (hook r) ids (hpSegs prep) ids0
+    run r pl = synthesizePooledSegsTraced (poolFor cfg) pl (hook r) ids (hpSegs prep) ids0
+
+    -- Section 4: reorder a run. The schedule relies on the Section 3 rule at
+    -- barriers, so the original evict rule keeps the pooled circuit.
+    scheduled (_, _, _, trace)
+      | hbClearLocal cfg = scheduleTrace (hbSchedule cfg) ids ids0 trace
+      | otherwise        = Nothing
+    ebitsOf (_, _, _, (_, e, _, _), s) = maybe e scEbits s
+    peakOf  (_, _, _, _, s)            = maybe 0 scPeak s
 
     relaxes = case hbRelaxH cfg of
       RelaxOff  -> [False]
@@ -415,14 +434,16 @@ hBoundaryDetailed cfg prep ids0 =
                           , ("global forced",    ForcePlacement  (look gp))
                           , ("per-chunk",        LocalPlacement) ]
 
-    results = [ (n ++ (if r then " + Sec. 3.2" else ""), r, planM, run r pl)
+    results = [ (n ++ (if r then " + Sec. 3.2" else ""), r, planM, res, scheduled res)
               | r <- relaxes
               , let planM = if r then planOn else planOff
-              , (n, pl) <- candidatesFor planM ]
-    -- First candidate wins ties (minimumBy keeps the first minimum), so
-    -- the exact-map runs win over Section 3.2 runs with equal ebits.
-    (name, relaxedW, planW, (gates, ebits, stats)) =
-      minimumBy (comparing (\(_, _, _, (_, e, _)) -> e)) results
+              , (n, pl) <- candidatesFor planM
+              , let res = run r pl ]
+    -- Fewest ebits, then (Section 4) fewest ancillas. The first candidate
+    -- wins ties (minimumBy keeps the first minimum), so the exact-map runs
+    -- win over Section 3.2 runs with equal cost.
+    best = minimumBy (comparing (\c -> (ebitsOf c, peakOf c))) results
+    (name, relaxedW, planW, (poolGates, _, stats, _), sched) = best
 
 synthesizeHBoundaryPrepared :: HBoundarySettings -> HBPrepared -> [ID] -> ([Primitive], Int)
 synthesizeHBoundaryPrepared cfg prep ids0 =
@@ -440,7 +461,7 @@ hBoundaryCost cfg prep ids0 = hrEbits (hBoundaryDetailed cfg prep ids0)
 -- | Report lines for the split with QPU0 wires 'ids0'.
 hBoundaryReport :: HBoundarySettings -> HBPrepared -> [ID] -> [String]
 hBoundaryReport cfg prep ids0 =
-  [ "H-boundary synthesis (generalized ranksynth, Sections 3, 3.1 and 3.2):" ] ++
+  [ "H-boundary synthesis (generalized ranksynth, Sections 3, 3.1, 3.2 and 4):" ] ++
   [ "  Swap / CZ gates folded into CNOT-dihedral blocks: " ++ show (hpLinearized prep)
   | hpLinearized prep > 0 ] ++
   [ "  variables: " ++ show (length (hpIds prep)) ++ " inputs + "
@@ -452,17 +473,25 @@ hBoundaryReport cfg prep ids0 =
   , "  barrier rule: " ++ (if hbClearLocal cfg
                              then "Section 3 (clear on the own QPU, drop <= 1 ancilla per changed wire on the other)"
                              else "evict (original pool rule)")
-  , "  at barriers: " ++ show (pstClears st) ++ " local clears (step 3), "
+  , "  pooled run, at barriers: " ++ show (pstClears st) ++ " local clears (step 3), "
       ++ show (pstRotations st) ++ " ancilla rotations (step 4), "
       ++ show (pstDropped st) ++ " ancillas dropped (step 5)"
-  , "  ancillas dropped by the cap: " ++ show (pstCapped st)
+  , "  pooled run, ancillas dropped by the cap: " ++ show (pstCapped st)
       ++ ", closed at the end: " ++ show (pstAtEnd st)
   , "  Section 3.2 relaxed chunk targets: " ++ show (hbRelaxH cfg)
       ++ "; winning run " ++ (if hrRelaxed r then "uses it (" ++ show (pstRelaxed st) ++ " chunks relaxed)"
                                               else "uses exact chunk maps")
   , "  reference, original pool rule on the same blocks: " ++ show refEbits ++ " ebits"
-  ]
+  ] ++ scheduleLines
   where
+    scheduleLines = case hrSchedule r of
+      Nothing
+        | hbSchedule cfg == ScheduleOff -> [ "  Section 4 ancilla schedule: off" ]
+        | otherwise -> [ "  Section 4 ancilla schedule: skipped (needs the Section 3 barrier rule)" ]
+      Just s  -> [ "  Section 4 ancilla schedule (" ++ show (hbSchedule cfg) ++ "): " ++ scLabel s
+                 , "    ancillas at once: " ++ show (maxAncillasInUse (hrPoolGates r)) ++ " (pooled run) -> "
+                     ++ show (scPeak s) ++ "; QPU 0 needs " ++ show (scPerQpu s `at` Q0)
+                     ++ ", QPU 1 needs " ++ show (scPerQpu s `at` Q1) ]
     r  = hBoundaryDetailed cfg prep ids0
     st = hrStats r
     refEbits = snd (synthesizePooledSegs ((hbPool cfg) { psBarrier = EvictKilled })
@@ -614,6 +643,38 @@ hBoundaryExamples =
                  , H "a"
                  , CNOT "x" "y" ]
 
+-- | Section 4: (name, ebits, most ancillas at once, the schedule in words,
+--   distribution valid and equivalent to the input). The sender half of a
+--   Bell pair counts while it is alive, so k live shares give k or k + 1.
+scheduleExamples :: [(String, Int, Int, String, Bool)]
+scheduleExamples =
+  [ run "Sec. 4 example, x1 x2 x3 | y1 y2 y3 y4 (expect 3 ebits, 3 at once, 2 of them shares)"
+        ScheduleSplit example ["x1", "x2", "x3"] ["y1", "y2", "y3", "y4"]
+  , run "  same, schedule off (expect 3 ebits, 4 at once, 3 of them shares)"
+        ScheduleOff example ["x1", "x2", "x3"] ["y1", "y2", "y3", "y4"]
+  , run "linear map only, a b | c d (expect 4 ebits, 3 at once)"
+        ScheduleSplit linear ["a", "b"] ["c", "d"]
+  , run "  same, linear shares pinned (expect 4 ebits, 5 at once)"
+        SchedulePinned linear ["a", "b"] ["c", "d"]
+  ]
+  where
+    run name mode circ i0 i1 =
+      let ids   = i0 ++ i1
+          r     = hBoundaryDetailed defaultHBoundarySettings { hbSchedule = mode }
+                                    (prepareHBoundary ids circ) i0
+          out   = hrGates r
+          parts = Map.fromList ([ (q, 0) | q <- i0 ] ++ [ (q, 1) | q <- i1 ])
+          dim   = 2 ^ length ids :: Int
+          psi   = [ mkPolar (1 / sqrt (fromIntegral dim)) (0.7 * fromIntegral k + 0.3)
+                  | k <- [0 .. dim - 1] ]
+      in ( name, hrEbits r, maxAncillasInUse out
+         , maybe "" (showSchedule ids . scActions) (hrSchedule r)
+         , verifyDist out parts && simulateEquivalent ids psi circ out == Right True )
+    parity cs t = [ CNOT c t | c <- cs ] ++ [T t] ++ [ CNOT c t | c <- cs ]
+    example = parity ["x1"] "y1" ++ parity ["x1", "x2"] "y2"
+              ++ parity ["x2", "x3"] "y3" ++ parity ["x3"] "y4"
+    linear  = [CNOT "a" "c", CNOT "b" "d", CNOT "c" "a", CNOT "d" "b"]
+
 testWires :: [ID]
 testWires = ["a", "b", "c", "d"]
 
@@ -645,8 +706,9 @@ arbitrarySettings = do
   look  <- elements [0, 4]
   tie   <- elements [True, False]
   relax <- elements [minBound .. maxBound]
+  sched <- elements [minBound .. maxBound]
   return defaultHBoundarySettings
-    { hbClearLocal = clear, hbGlobalPlan = mode, hbRelaxH = relax
+    { hbClearLocal = clear, hbGlobalPlan = mode, hbRelaxH = relax, hbSchedule = sched
     , hbPool = (hbPool defaultHBoundarySettings) { psMaxHeld = cap, psLookahead = look, psTieBreak = tie } }
 
 arbitraryState :: Int -> Gen [Amp]
@@ -725,11 +787,33 @@ prop_BestNoWorse =
         local = hBoundaryCost defaultHBoundarySettings { hbGlobalPlan = GlobalOff, hbRelaxH = RelaxOff } prep ids0
     in best <= local
 
+-- Section 4: scheduling never adds ebits or ancillas to the pooled run, and
+-- the predicted peak is the peak of the circuit.
+prop_ScheduleNoWorse :: Property
+prop_ScheduleNoWorse =
+  forAll arbitraryCircuit $ \circ ->
+  forAll (choose (1, length testWires - 1)) $ \n0 ->
+  forAll (elements [SchedulePinned, ScheduleSplit]) $ \mode ->
+    let cfg  = defaultHBoundarySettings { hbGlobalPlan = GlobalOff, hbRelaxH = RelaxOff, hbSchedule = mode }
+        prep = prepareHBoundary testWires circ
+        ids0 = take n0 testWires
+        off  = hBoundaryDetailed cfg { hbSchedule = ScheduleOff } prep ids0
+        r    = hBoundaryDetailed cfg prep ids0
+        peak = maxAncillasInUse (hrGates r)
+    in hrEbits r <= hrEbits off && peak <= maxAncillasInUse (hrGates off)
+         && fmap scPeak (hrSchedule r) == Just peak
+
 hBoundaryTests :: IO ()
 hBoundaryTests = do
   quickCheck prop_HBoundaryCorrect
   quickCheck prop_RandomRelaxCorrect
   quickCheck prop_BestNoWorse
+  quickCheck prop_ScheduleNoWorse
   mapM_ (\(name, e, ok) -> putStrLn (name ++ ": " ++ show e ++ " ebits, "
                                      ++ (if ok then "valid + equivalent" else "FAILED")))
         hBoundaryExamples
+  mapM_ (\(name, e, peak, text, ok) -> do
+           putStrLn (name ++ ": " ++ show e ++ " ebits, " ++ show peak ++ " at once, "
+                     ++ (if ok then "valid + equivalent" else "FAILED"))
+           if null text then return () else putStrLn ("    " ++ text))
+        scheduleExamples
